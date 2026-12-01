@@ -218,13 +218,13 @@ def test_every_panel_vendor_has_a_diagnosis() -> None:
         assert message.endswith("quota breaker open (throttled)")
 
 
-class _FakeResponse:
-    """What `APIStatusError.__init__` reads off a response (see test_judge)."""
+def _status_response(status: int):
+    """A real in-memory response with a real request (see test_judge)."""
+    import httpx2
 
-    def __init__(self, status: int) -> None:
-        self.status_code = status
-        self.headers: dict[str, str] = {}
-        self.request = None
+    return httpx2.Response(
+        status, request=httpx2.Request("POST", "https://judge.invalid/v1/messages")
+    )
 
 
 @pytest.mark.parametrize("status, exc_name", [(404, "NotFoundError"), (429, "RateLimitError")])
@@ -238,7 +238,7 @@ def test_real_judge_reason_keeps_type_and_status(monkeypatch, status, exc_name) 
     from injection_scanner import judge
 
     def raiser(sdk):
-        exc = getattr(sdk, exc_name)("msg", response=_FakeResponse(status), body=None)
+        exc = getattr(sdk, exc_name)("msg", response=_status_response(status), body=None)
 
         def create(*_a, **_kw):
             raise exc
