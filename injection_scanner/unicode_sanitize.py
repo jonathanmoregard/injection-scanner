@@ -32,7 +32,7 @@ Profiles:
   - "prose" (default): the set above. Tuned for research reports, where
     emoji selectors, RTL marks, soft hyphens and private-use glyphs occur
     in benign text.
-  - "code": strict, for source diffs (used by the pr-gate). Adds everything
+  - "code": strict, for source diffs. Adds everything
     the prose profile spares for benign-text reasons: emoji variation
     selectors U+FE00..U+FE0F (the GlassWorm vector), all private-use code
     points (BMP and planes 15/16), U+00AD, U+200E/U+200F, U+2028/U+2029,
@@ -190,7 +190,7 @@ def _is_emoji_presentation(text: str, i: int) -> bool:
 def find_hidden(text: str, profile: str = "code") -> list[tuple[int, int]]:
     """(index, code point) of every hidden code point in `text`.
 
-    For callers that must BLOCK on any hit (the pr-gate) rather than strip:
+    For callers that must BLOCK on any hit rather than strip:
     no density test and no minimum count, so a two-character payload is
     reported. One exception under the code profile: a single emoji
     presentation selector after an emoji base ("⚠️") is ordinary text, not a

@@ -4,9 +4,9 @@ The prose profile deliberately leaves emoji variation selectors, private-use
 code points, soft hyphens, LRM/RLM and line/paragraph separators alone,
 because stripping them corrupts benign multilingual text. Source code has no
 such excuse, and those are exactly the code points the GlassWorm campaign
-(2025) used to hide a payload in what reviewers saw as an empty string. The
-pr-gate blocks on ANY hit of the code profile, so a two-character payload
-must be found — `is_anomalous` and its minimum-count floor are not involved.
+(2025) used to hide a payload in what reviewers saw as an empty string. A
+caller that blocks on ANY hit of the code profile needs a two-character
+payload found — `is_anomalous` and its minimum-count floor are not involved.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ _PROSE_BEFORE = (
     | set(range(0x206A, 0x2070))
 )
 
-# The additions the pr-gate design names explicitly.
+# The additions the code profile exists for.
 _CODE_REQUIRED = (
     set(range(0xFE00, 0xFE10))            # emoji variation selectors (GlassWorm)
     | set(range(0xE000, 0xF900))          # BMP private use
