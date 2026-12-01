@@ -143,19 +143,16 @@ _JUDGES_BY_PROVIDER = {
 }
 
 
-class _FakeResponse:
-    """The only two things `APIStatusError.__init__` reads off a response.
+def _status_response(status: int) -> httpx2.Response:
+    """A real response with a real request, built in memory; nothing is sent.
 
-    Duck-typed rather than a real `httpx.Response` so this module needs no
-    dependency beyond the two SDKs the package already declares — the real
-    SDK exception CLASS is still what gets raised, which is the part that
-    matters: it is where `status_code` actually comes from.
+    Not duck-typed: what `APIStatusError.__init__` reads off a response grows
+    between SDK releases (openai 3.61 started copying `response.request`), and
+    a fake that only has what one release reads breaks on the next.
     """
-
-    def __init__(self, status: int) -> None:
-        self.status_code = status
-        self.headers: dict[str, str] = {}
-        self.request = None
+    return httpx2.Response(
+        status, request=httpx2.Request("POST", "https://judge.invalid/v1/messages")
+    )
 
 
 def _sdk_status_error(sdk: str, status: int = 429):
@@ -164,14 +161,14 @@ def _sdk_status_error(sdk: str, status: int = 429):
 
         return anthropic.RateLimitError(
             _JUDGE_STR_E_MARKER,
-            response=_FakeResponse(status),  # type: ignore[arg-type]
+            response=_status_response(status),
             body={"error": {"type": "rate_limit_error", "message": "slow down"}},
         )
     import openai
 
     return openai.RateLimitError(
         _JUDGE_STR_E_MARKER,
-        response=_FakeResponse(status),  # type: ignore[arg-type]
+        response=_status_response(status),
         body={"message": "slow down", "type": "rate_limit_error"},
     )
 
