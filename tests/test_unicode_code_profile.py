@@ -1,12 +1,8 @@
-"""The strict `profile="code"` of `injection_scanner.unicode_sanitize`.
+"""The strict `profile="code"` of `unicode_sanitize`.
 
-The prose profile deliberately leaves emoji variation selectors, private-use
-code points, soft hyphens, LRM/RLM and line/paragraph separators alone,
-because stripping them corrupts benign multilingual text. Source code has no
-such excuse, and those are exactly the code points the GlassWorm campaign
-(2025) used to hide a payload in what reviewers saw as an empty string. A
-caller that blocks on ANY hit of the code profile needs a two-character
-payload found — `is_anomalous` and its minimum-count floor are not involved.
+In source, the code points the prose profile spares for benign text are what
+hides a payload in an apparently empty string, and a caller that blocks on any
+hit must see even a two-character payload.
 """
 from __future__ import annotations
 
@@ -15,9 +11,9 @@ import pytest
 from injection_scanner import unicode_sanitize as us
 
 
-# The prose strip set as it stood before the code profile existed. Spelled
-# out here, independently of the module constants, so that a change to the
-# prose behaviour cannot hide behind a matching change to a constant.
+# The prose strip set, which the code profile must leave unchanged. Spelled out
+# independently of the module constants so a prose change cannot hide behind a
+# matching constant change.
 _PROSE_BEFORE = (
     set(range(0xE0000, 0xE0080))
     | set(range(0xE0100, 0xE01F0))
@@ -82,7 +78,7 @@ def test_code_profile_catches_every_named_addition():
 
 
 @pytest.mark.parametrize("cp", [
-    0x3164,   # HANGUL FILLER — the 2021 "invisible backdoor" identifier
+    0x3164,   # HANGUL FILLER, usable as an invisible identifier
     0x115F, 0x1160, 0xFFA0,  # other Hangul fillers, render as nothing
     0x034F,   # COMBINING GRAPHEME JOINER
     0x180B, 0x180C, 0x180D, 0x180F,  # Mongolian free variation selectors
