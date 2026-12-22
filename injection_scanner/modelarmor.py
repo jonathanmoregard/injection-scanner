@@ -1,41 +1,21 @@
-"""
-Layer 2 adapter: Google Cloud Model Armor, FAIL-CLOSED.
+"""Layer 2 adapter for Google Cloud Model Armor, failing closed.
 
-One member of the L2 panel (`injection_scanner.l2`). This module owns only
-what is Model Armor's: the service-account credential and its OAuth token,
-the endpoint built from validated ids, the size cap, the monthly token
-budget, the request payload and the strict response parse. Transport,
-pacing and transport-failure reasons are `injection_scanner.vendor_http`'s;
-the token exchange goes through the same hardened opener, unpaced.
+Owns the service-account credential and its OAuth token, the endpoint built
+from validated ids, the size cap, the monthly token budget, the request payload
+and the strict response parse. Transport and pacing belong to `vendor_http`,
+whose hardened opener also carries the token exchange, unpaced.
 
-Order, each step before anything that costs more:
-  1. credential (`keyloader`: FILE > env > keyring) — `no-key` /
-     `key-config-error`;
-  2. endpoint from `MODEL_ARMOR_PROJECT` / `_LOCATION` / `_TEMPLATE` —
-     `url-config-error`; the URL is BUILT here, never read from the
-     environment, and checked against the exact destination;
-  3. size — a text over `MAX_CHARS` is split into overlapping windows,
-     each a request of its own through steps 4-6; one needing more than
-     `MAX_CHUNKS` windows is `too-large`, never sent (unavailable, never a
-     pass);
-  4. limiter (`vendor_http.paced_post`); a call it refuses touches neither
-     OAuth nor the budget;
-  5. once admitted, immediately before the POST (`paced_post`'s
-     `before_send`): the OAuth access token, cached in process —
-     `token-error[:<status>]`; chosen after the limiter wait so it cannot
-     expire while the call queues. A 429/503 from the token endpoint trips the
-     vendor's fleet breaker like one from Model Armor. Then the monthly-budget
-     reservation, kept only for a decoded HTTP 200 and released otherwise
-     (`_Spend`);
-  6. strict parse of the `pi_and_jailbreak` filter result.
+Each step comes before anything that costs more: credential; endpoint, built
+from the `MODEL_ARMOR_PROJECT` / `_LOCATION` / `_TEMPLATE` ids (no URL is read
+from the environment); size (a text needing more than `MAX_CHUNKS` windows is
+`too-large` and never sent); the limiter; then, once admitted and right before
+the POST, the OAuth token (so it cannot expire while the call queues) and the
+monthly-budget reservation (`_Spend`); last the strict parse. The first two are
+`_preflight`, shared with `ready()`, so boot refuses on exactly what a scan
+would.
 
-Steps 1-2 are `_preflight`, shared with `ready()` (boot readiness), so boot
-refuses on exactly what a scan would, without any network call.
-
-Invariant 4 ("the caught bytes never return"): `reason` carries only fixed
-labels, exception TYPE names and a bounded HTTP status — never the text, the
-credential, the token, or anything Model Armor said (`sanitizationMetadata`
-is never read).
+`reason` carries only fixed labels, exception type names and a bounded HTTP
+status, never text Model Armor sent (`sanitizationMetadata` is ignored).
 """
 from __future__ import annotations
 
@@ -85,38 +65,31 @@ _PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
 _LOCATION = re.compile(r"[a-z]+(-[a-z]+[0-9]+)?\Z")
 _TEMPLATE = re.compile(r"[A-Za-z0-9_-]{1,63}\Z")
 
-# The prompt-injection filter accepts up to 65,536 tokens. The size cap is a
-# character count PER REQUEST: 240,000 sits under 65,536 tokens at Google's ~4
-# characters per token. The ceiling is that token limit in characters; the
-# floor keeps a typo from making every window tiny.
+# Per request, in characters: the prompt-injection filter accepts 65,536
+# tokens, and the default stays under that at Google's ~4 characters per
+# token. The floor keeps a typo from making every window tiny.
 ENV_MAX_CHARS = "MAX_CHARS"
 DEFAULT_MAX_CHARS = 240_000
 MAX_CHARS_RANGE = (1_000, 262_144)
 
-# A longer text is scanned as overlapping windows of `MAX_CHARS` (see
-# `windows`). Consecutive windows share `OVERLAP_CHARS`, so an injection no
-# longer than the overlap lies wholly inside at least one window wherever it
-# sits — a cut between windows cannot split it out of view. 10,000 characters
-# costs ~4% extra tokens on a full window. The overlap is capped at half a
-# window so every window still advances by at least half its size.
+# Consecutive windows share `OVERLAP_CHARS`, so an injection no longer than the
+# overlap lies wholly inside some window. Capped at half a window, so every
+# window advances by at least half its size.
 ENV_OVERLAP_CHARS = "OVERLAP_CHARS"
 DEFAULT_OVERLAP_CHARS = 10_000
 OVERLAP_CHARS_RANGE = (500, 131_072)
 
-# Windows per text. A text that needs more is `too-large`, never sent: every
-# window is a request and a reservation against the monthly budget, so an
-# unbounded input must not turn into unbounded spend. 8 default windows cover
-# ~1.8M characters, over three times research-agent's 512 KiB report cap.
+# A text needing more windows is `too-large`, never sent: each window is a
+# request and a budget reservation, so unbounded input must not become
+# unbounded spend. The default covers several times research-agent's 512 KiB
+# report cap.
 ENV_MAX_CHUNKS = "MAX_CHUNKS"
 DEFAULT_MAX_CHUNKS = 8
 MAX_CHUNKS_RANGE = (1, 64)
 
-# The free tier is 2M tokens a month and nothing server-side stops a project
-# past it: it is billed instead, at $0.10 per 1M tokens. The fleet scans about
-# 1.5M tokens a month, so a cap at the free tier would refuse scans late in a
-# heavy month, and with a panel floor of 2 that refuses every report. The
-# default is a runaway guard, not a free-tier fence: 20M tokens is at most
-# ~$1.80 a month over the free tier. 0 refuses every call.
+# Nothing server-side stops a project past the free tier; it is billed. A cap
+# at the free tier would refuse scans late in a heavy month, so the default is
+# a runaway guard, not a free-tier fence. 0 refuses every call.
 ENV_MONTHLY_TOKENS = "MONTHLY_TOKENS"
 DEFAULT_MONTHLY_TOKENS = 20_000_000
 MONTHLY_TOKENS_RANGE = (0, 100_000_000)
@@ -472,14 +445,11 @@ def ready() -> str | None:
 class _Spend:
     """One call's monthly-budget spend: reserve, then settle.
 
-    `reserve` runs as `paced_post`'s `before_send`, after the limiter admits
-    the call: the estimate is taken under the ledger lock, so concurrent
-    callers across the fleet cannot overshoot the month. `settle` keeps it
-    only when Model Armor answered with a decoded HTTP 200 — the outcome it
-    bills, whatever the verdict — and releases it for every other outcome, so
-    a dead or erroring endpoint cannot drain the month with zero verdicts.
-    A timeout is released too although Google may have billed it, so the
-    ledger can under-count by such calls; a runaway guard tolerates that.
+    `reserve` runs as `paced_post`'s `before_send`, under the ledger lock, so the
+    fleet cannot overshoot the month. `settle` keeps the reservation only for a
+    decoded HTTP 200, which is what Google bills, and releases it otherwise, so a
+    failing endpoint cannot drain the month. A timeout is released although Google
+    may have billed it; a runaway guard tolerates that under-count.
     """
 
     def __init__(self, cost: int) -> None:
@@ -514,28 +484,18 @@ class _Spend:
 def check(text: str, *, max_wait_s: float | None = None) -> VendorResult:
     """Classify `text` with Model Armor's prompt-injection filter. FAIL-CLOSED.
 
-    Reasons (closed vocabulary):
-      * `model_armor_unavailable:no-key`           — no credential configured
-      * `model_armor_unavailable:key-config-error` — credential unreadable, or
-                                                     not a service-account key
-                                                     for `TOKEN_URI`
-      * `model_armor_unavailable:url-config-error` — project / location /
-                                                     template missing or invalid
-      * `model_armor_unavailable:too-large`        — needs more than
-                                                     `MAX_CHUNKS` windows; not
-                                                     sent
-      * `model_armor_unavailable:token-error[:<status>]`
-                                                   — OAuth exchange failed
-      * `model_armor_unavailable:throttled`        — fleet pacing, quota
-                                                     breaker, or monthly budget
-      * `model_armor_unavailable:limiter-error`    — limiter or budget unusable
-      * `model_armor_unavailable:service-unavailable` / `:<ExcType>[:<status>]`
-                                                   — see `vendor_http.paced_post`
-      * `model_armor_unavailable:skipped`          — the filter did not run
-      * `model_armor_unavailable:partial-invocation` — not every filter ran
-      * `model_armor_unavailable:bad-response`     — unknown response shape
-      * `model_armor:prompt_attack`                — `MATCH_FOUND`
-      * `pass`                                     — `NO_MATCH_FOUND`
+    Reasons, all `model_armor_unavailable:<condition>` unless noted:
+      * `no-key`; `key-config-error` (unreadable, or not a service-account key
+        for `TOKEN_URI`); `url-config-error` (project, location or template
+        missing or invalid)
+      * `too-large`: needs more than `MAX_CHUNKS` windows; not sent
+      * `token-error[:<status>]`: the OAuth exchange failed (a 429 is `HTTPError:429`)
+      * `throttled` (fleet pacing, quota breaker or monthly budget),
+        `limiter-error` (limiter or budget unusable), or another transport reason
+        from `vendor_http.paced_post`
+      * `skipped` (the filter did not run), `partial-invocation` (not every filter
+        ran), `bad-response` (unknown response shape)
+      * `model_armor:prompt_attack` for `MATCH_FOUND`; `pass` for `NO_MATCH_FOUND`
 
     A text over `MAX_CHARS` is scanned as overlapping windows (`windows`),
     one request each, in order. The first window that is flagged or

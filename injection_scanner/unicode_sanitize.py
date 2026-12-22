@@ -1,53 +1,25 @@
-"""
-Layer 0: Unicode normalization + covert-channel stripping.
+"""Layer 0: Unicode normalization and covert-channel stripping.
 
-Based on the convergent recommendation from Boucher et al. ("Bad Characters",
-IEEE S&P 2022), Unicode Technical Standard #39 (confusables), Trojan Source
-(Boucher & Anderson 2021), and Rehberger's ASCII-smuggler catalogue.
-
-The variation-selector channel (Variation Selectors Supplement,
-U+E0100..U+E01EF) is a byte-smuggling vector popularized by Paul Butler's
-"Smuggling arbitrary data through an emoji" (2024) and demonstrated by
-Riley Goodside for hidden LLM instructions: a payload is encoded as a run
-of variation selectors with no visible glyph. These have no benign text
-use and are stripped here. Note the emoji variation selectors U+FE00..U+FE0F
-(e.g. U+FE0F in "warning" and "heart" emoji) are deliberately NOT stripped —
-they have common benign use and removing them corrupts legitimate emoji.
-
-Goals:
-  - Remove invisible channels that can carry hidden instructions or exfil
-    payloads: tag block (U+E0000..U+E007F), variation-selector supplement
-    (U+E0100..U+E01EF), zero-width marks, bidi overrides, and a small set of
-    deprecated/covert format characters (word joiner, invisible math
-    operators, Mongolian vowel separator, deprecated format controls).
-  - NFKC-normalize so homoglyph lookalikes collapse before other scanners run.
-  - Flag anomalies (density of suspicious code points) — caller can escalate
-    to quarantine if density is above a threshold, even though the text has
-    been stripped.
-
-This is NOT a verdict layer on its own; it cleans input and emits a stats
-dict the orchestrator can use.
+Strips invisible channels that can carry hidden instructions or exfiltration
+(tag block, Variation Selectors Supplement, zero-width marks, bidi overrides, a
+few covert format characters), NFKC-normalizes so homoglyphs collapse before
+later layers run, and counts what it removed so the caller can escalate on
+density. Not a verdict layer on its own.
 
 Profiles:
-  - "prose" (default): the set above. Tuned for research reports, where
-    emoji selectors, RTL marks, soft hyphens and private-use glyphs occur
+  - "prose" (default), for reports: spares emoji variation selectors
+    U+FE00..U+FE0F, RTL marks, soft hyphens and private-use glyphs, which occur
     in benign text.
-  - "code": strict, for source diffs. Adds everything
-    the prose profile spares for benign-text reasons: emoji variation
-    selectors U+FE00..U+FE0F (the GlassWorm vector), all private-use code
-    points (BMP and planes 15/16), U+00AD, U+200E/U+200F, U+2028/U+2029,
-    every other format character (category Cf), and the code points that
-    render as nothing (Hangul fillers, combining grapheme joiner, Mongolian
-    free variation selectors). Source code has no legitimate need for any
-    of them that an escape sequence cannot serve.
+  - "code", for source diffs: strips those too, plus every other format
+    character (Cf) and the code points that render as nothing. Source has no
+    need for any of them that an escape sequence cannot serve.
 """
 from __future__ import annotations
 
 import unicodedata
 from dataclasses import dataclass
 
-# Unicode ranges / points to strip entirely. Anything in these groups is
-# overwhelmingly abusive (near-zero benign prevalence in research reports).
+# Stripped entirely: near-zero benign use in research reports.
 TAG_BLOCK = (0xE0000, 0xE007F)            # Rehberger ASCII smuggler
 VARIATION_SELECTORS_SUPPLEMENT = (0xE0100, 0xE01EF)  # Butler/Goodside smuggler
 BIDI_OVERRIDES = (
@@ -56,26 +28,21 @@ BIDI_OVERRIDES = (
 )                                         # Trojan Source
 ZERO_WIDTH = (0x200B, 0x200C, 0x200D, 0xFEFF)   # Bad Characters
 
-# Discrete covert/deprecated format code points with near-zero benign
-# prevalence. Stripped and counted as `fmt_hits`. Deliberately EXCLUDES
-# U+FE00..U+FE0F (emoji variation selectors — U+FE0F appears in "warning"/
-# "heart" emoji), U+200E/U+200F (LRM/RLM, legitimate in Arabic/Hebrew RTL
-# text), and U+00AD (SOFT HYPHEN, legitimate hyphenation) — stripping any of
-# those would cause false positives on benign multilingual/emoji content.
+# Covert or deprecated format characters, counted as `fmt_hits`. Excludes
+# U+FE00..U+FE0F (emoji), U+200E/U+200F (RTL text) and U+00AD (soft hyphen),
+# which are benign in multilingual and emoji text.
 FMT_COVERT = frozenset(
     {0x180E}                              # MONGOLIAN VOWEL SEPARATOR (deprecated)
     | set(range(0x2060, 0x2065))          # WORD JOINER + invisible math operators
     | set(range(0x206A, 0x2070))          # deprecated format chars U+206A..U+206F
 )
 
-# Whitespace-in-weird-places: NBSP + line/paragraph separators often used
-# to desynchronize tokenizers but not always malicious. We strip only the
-# zero-width variants; NBSP is left alone.
+# Prose does not strip NBSP or the line/paragraph separators: they can desync
+# tokenizers but are often benign.
 
-# Code-profile additions, beyond everything the prose profile strips.
-# Emoji variation selectors U+FE00..U+FE0F are the GlassWorm (2025) vector:
-# a run of them inside a string literal decodes to a payload while the
-# reviewer sees an empty string.
+# Code-profile additions. Emoji variation selectors are the GlassWorm vector: a
+# run of them in a string literal decodes to a payload while a reviewer sees an
+# empty string.
 EMOJI_VARIATION_SELECTORS = (0xFE00, 0xFE0F)
 PRIVATE_USE = ((0xE000, 0xF8FF), (0xF0000, 0xFFFFD), (0x100000, 0x10FFFD))
 CODE_BIDI_MARKS = frozenset({0x200E, 0x200F, 0x061C})  # LRM, RLM, ALM
@@ -87,11 +54,8 @@ CODE_INVISIBLE = frozenset(
 
 PROFILES = ("prose", "code")
 
-# Confusable slashes that NFKC does NOT fold to ASCII `/`. Without
-# explicit translation, a tag like `<∕system-reminder>` (U+2215 DIVISION
-# SLASH) passes every regex that expects ASCII `/` — defeating the
-# wrap_escape defense. NFKC normalizes U+FF0F FULLWIDTH SOLIDUS already,
-# so this table only covers the cases NFKC misses.
+# Confusable slashes NFKC does not fold to `/` (it already folds U+FF0F).
+# Unfolded, `<∕system-reminder>` would slip past regexes expecting ASCII `/`.
 CONFUSABLE_SLASH_MAP = str.maketrans({
     "⁄": "/",  # FRACTION SLASH
     "∕": "/",  # DIVISION SLASH
@@ -190,12 +154,9 @@ def _is_emoji_presentation(text: str, i: int) -> bool:
 def find_hidden(text: str, profile: str = "code") -> list[tuple[int, int]]:
     """(index, code point) of every hidden code point in `text`.
 
-    For callers that must BLOCK on any hit rather than strip:
-    no density test and no minimum count, so a two-character payload is
-    reported. One exception under the code profile: a single emoji
-    presentation selector after an emoji base ("⚠️") is ordinary text, not a
-    covert channel, and blocking it would make every agent-written doc with
-    an emoji unmergeable.
+    For callers that block on any hit: no density test and no minimum count. Under
+    the code profile, a single emoji presentation selector after an emoji base
+    ("⚠️") is not a hit.
     """
     _check_profile(profile)
     code = profile == "code"
@@ -234,18 +195,13 @@ def sanitize(text: str, profile: str = "prose") -> SanitizeResult:
     )
 
 
-# Density threshold: if more than this fraction of characters had to be
-# stripped, the document is almost certainly hostile even post-sanitize
-# (strip still happened, but pattern implies an adversary).
+# Stripped fraction above which the document counts as hostile, even though it
+# was cleaned.
 ANOMALY_DENSITY = 0.001  # 0.1%
 
-# Absolute floor on stripped count before density can escalate to quarantine.
-# A pure ratio test false-positives on SHORT docs: a single stray zero-width
-# in a 200-char report is 0.5% > 0.1% and would be wrongly quarantined. This
-# floor is SAFE because covert chars are STRIPPED regardless of this flag —
-# the flag only governs escalation-to-quarantine, never whether the covert
-# channel survives. So a floor can never let a hidden channel through; it only
-# avoids over-escalating on incidental single-character noise.
+# Minimum stripped count before density can escalate: one stray zero-width in a
+# 200-char report is already 0.5%. Safe, because covert characters are
+# stripped either way; this only governs escalation to quarantine.
 ANOMALY_MIN_STRIPPED = 3
 
 

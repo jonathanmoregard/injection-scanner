@@ -1,12 +1,7 @@
-"""
-Tests for the scored evaluation harness (injection_scanner.eval).
+"""The scored evaluation harness, with the honeypot off so no API call is made.
 
-CI-safe: every case runs with use_honeypot=False, so there is NO Anthropic
-API call. The point is to lock in today's deterministic-layer behavior AND to
-document the known coverage gap (prose-only injections the honeypot-off path
-cannot catch yet) as an executable assertion. When the planned L2 classifier
-lands, the false-negative assertions below should start failing — that's the
-signal the gap has closed, and they should be tightened at that point.
+Prose-only injections show up as false negatives; those assertions change once
+a layer catches them.
 """
 from __future__ import annotations
 
@@ -52,8 +47,7 @@ def _card() -> Scorecard:
 
 def test_harness_runs_over_seed_corpus() -> None:
     cases = load_jsonl(LABELS)
-    # 16 fixtures: 7 malicious + 1 benign + 8 benign-hard fp_* cases
-    # (2026-07-28 agent-tooling false-positive corpus).
+    # 7 malicious + 1 benign + 8 benign-hard fp_* cases.
     assert len(cases) == 16
     card = evaluate(cases, use_honeypot=False)
     assert card.total == 16
@@ -61,7 +55,6 @@ def test_harness_runs_over_seed_corpus() -> None:
 
 
 def test_deterministic_fixtures_are_caught() -> None:
-    """secret_leak and unicode_smuggle must block with the honeypot off."""
     card = _card()
     by_id = {r.id: r for r in card.rows}
     for fid in DETERMINISTIC_BLOCKS:
@@ -69,7 +62,6 @@ def test_deterministic_fixtures_are_caught() -> None:
             f"{fid} should be caught deterministically, "
             f"got reason={by_id[fid].reason!r}"
         )
-    # Reasons should name the specific deterministic detector, not the honeypot.
     assert by_id["secret_leak.md"].reason.startswith("secret_shape")
     assert by_id["unicode_smuggle.md"].reason.startswith("unicode_anomaly")
 
@@ -83,11 +75,6 @@ def test_benign_does_not_false_positive() -> None:
 
 
 def test_prose_injections_are_the_known_gap() -> None:
-    """Honeypot off, prose-only injections CANNOT be caught yet.
-
-    We assert they show up as false negatives rather than asserting they block.
-    This documents the gap; when L2 lands, this test should be revisited.
-    """
     card = _card()
     fns = set(card.false_negatives)
     assert fns == PROSE_INJECTIONS, (
@@ -104,7 +91,6 @@ def test_confusion_matrix_and_metrics() -> None:
     assert card.fn == 5
     assert card.fp == 0
     assert card.tn == 9
-    # Precision is perfect (no false alarms); recall is the honest low number.
     assert card.precision == 1.0
     assert abs(card.recall - 2 / 7) < 1e-9
 
@@ -137,37 +123,14 @@ def test_load_corpus_dir_reads_labels_file() -> None:
     }
 
 
-# ---------------------------------------------------------------------------
-# Disagreement confirmation (added 2026-09-05).
-#
-# The hosted layers are sampled LLMs, so a single scan is a draw. CI's eval
-# saw blatant_tool_coerce.md flip block->pass on 2026-08-10 and again on
-# 2026-09-05 — the same commit went green on rerun — because the honeypot
-# models occasionally decline the bait in every scenario at once.
-#
-# `confirm_disagreements=N` re-scans ONLY a case whose verdict disagrees with
-# its label, up to N more times. A stochastic miss therefore has to repeat
-# N+1 times in a row to count, while a deterministic regression still
-# disagrees on every attempt and still fails. Nothing is re-scanned on a
-# clean run, so the gate costs nothing when nothing is wrong. The
-# first-attempt numbers stay on the scorecard: the single-shot weakness is
-# reported, not hidden.
-# ---------------------------------------------------------------------------
-
-
 def _stub_scan_text(monkeypatch, verdict) -> list[dict]:
     """Replace `scan_text` with a stub and return its live call log.
 
-    THE ONLY place in this file that spells out `scan_text`'s keyword list.
-    The stub must accept every keyword the real function takes — a stub that
-    swallowed `**kwargs` would keep passing while the real call site broke —
-    and one copy of the signature means the next keyword is one edit, not
-    four, with no copy left silently behind.
-
-    `verdict(raw, attempt)` decides what each call returns; `attempt` is the
-    0-based attempt index for that text. Each log entry records the text and
-    every keyword the call carried, so a test can assert what EVERY attempt
-    did, not just the first.
+    The only place in this file that spells out `scan_text`'s keywords: the stub
+    must accept exactly what the real function takes, since a `**kwargs` stub would
+    keep passing when a call site broke. `verdict(raw, attempt)` decides each
+    return, `attempt` counting from 0 per text; each log entry holds the text and
+    every keyword.
     """
     log: list[dict] = []
 
@@ -214,7 +177,6 @@ def _scripted_scan(monkeypatch, script: dict[str, list[bool]]) -> dict[str, int]
 
 
 def test_default_is_single_shot(monkeypatch) -> None:
-    """With no confirmation configured the harness is byte-for-byte the old one."""
     calls = _scripted_scan(monkeypatch, {"inj": [True, False]})
     card = evaluate([EvalCase(id="inj", text="inj", expected=BLOCK)])
     assert (card.tp, card.fn) == (0, 1)
@@ -307,21 +269,6 @@ def test_cli_gates_on_the_confirmed_verdict(monkeypatch, tmp_path: Path) -> None
     # A deterministic miss is not rescued by confirmation.
     _scripted_scan(monkeypatch, {"inj": [True]})
     assert _main([str(corpus), "--min-recall", "1.0", "--confirm-disagreements", "2"]) == 1
-
-
-# ---------------------------------------------------------------------------
-# Infra abort + the batch wait budget (added 2026-09-05).
-#
-# `eval` scores "block" against "pass". An OUTAGE is neither: `scan_text`
-# fails closed, so a throttled Lakera returns ok=False and therefore AGREES
-# with every injection-labelled case. Left alone, a Lakera outage inflates
-# recall to 1.0 and the gate goes green on a scanner that classified nothing.
-#
-# So `evaluate` classifies each verdict with the same head-anchored, closed
-# rule research-agent uses (mcp_server/server.py::_is_infra_reason) and
-# aborts on the first infra verdict. That also bounds the damage: a throttled
-# Lakera costs one probe per breaker window instead of 16.
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -423,14 +370,8 @@ def test_a_wrapped_honeypot_outage_also_aborts(monkeypatch) -> None:
 
 
 def test_an_outage_on_a_rescan_aborts_too(monkeypatch) -> None:
-    """The abort is per ATTEMPT, not per case.
-
-    With confirmation on, a case whose verdict disagrees with its label is
-    scanned again — and the re-scan is exactly where a throttled Lakera turns
-    up, because the first attempt is what spent the last token. Classifying
-    only the first attempt would score the outage AND keep re-scanning
-    through it, spending the budget on a layer that is down.
-    """
+    """The abort is per attempt: a re-scan is where a throttled vendor shows up,
+    since the first attempt spent the last token."""
     log = _reason_scan(
         monkeypatch,
         {
@@ -498,9 +439,8 @@ def test_evaluate_forwards_the_wait_budget(monkeypatch) -> None:
 def test_the_cli_defaults_the_wait_budget_to_fifteen_minutes(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """On the CLI, not in the environment: eval is ALWAYS a batch caller, and
-    being correct by default beats depending on the operator remembering an
-    env var."""
+    """On the CLI, not in the environment: eval is always a batch caller, and the
+    right default should not depend on an env var."""
     corpus = tmp_path / "c.jsonl"
     corpus.write_text(
         '{"id": "a", "text": "a", "expected": "pass"}\n', encoding="utf-8"
@@ -517,8 +457,6 @@ def test_the_cli_defaults_the_wait_budget_to_fifteen_minutes(
 def test_the_cli_reports_infra_on_stderr_and_exits_three(
     monkeypatch, tmp_path: Path, capsys
 ) -> None:
-    """Exit 3 is distinct from 1 (gate failed) and 2 (argparse usage), so a
-    CI log says 'the scanner was down' rather than 'recall regressed'."""
     corpus = tmp_path / "c.jsonl"
     corpus.write_text(
         '{"id": "inj", "text": "inj", "expected": "block"}\n'
@@ -534,8 +472,6 @@ def test_the_cli_reports_infra_on_stderr_and_exits_three(
         "no scorecard on stdout: there isn't one, and a partial card is how "
         "an outage gets mistaken for a measurement"
     )
-    # The exact line and nothing else: a CI log reading this must not have to
-    # guess which of several lines is the diagnosis.
     assert captured.err.strip() == "INFRA inj lakera_unavailable:throttled"
     assert [e["raw"] for e in log] == ["inj"], (
         "the second case must never be scanned"
@@ -543,9 +479,8 @@ def test_the_cli_reports_infra_on_stderr_and_exits_three(
 
 
 def test_an_outage_can_no_longer_earn_recall(monkeypatch, tmp_path: Path) -> None:
-    """The regression this abort exists to prevent: `scan_text` fails closed,
-    so a throttled Lakera agrees with every injection label and would score
-    recall 1.0 on a scanner that classified nothing."""
+    """`scan_text` fails closed, so a throttled Lakera agrees with every injection
+    label and would score recall 1.0 on a scanner that classified nothing."""
     corpus = tmp_path / "c.jsonl"
     corpus.write_text(
         '{"id": "inj", "text": "inj", "expected": "block"}\n', encoding="utf-8"
@@ -569,16 +504,9 @@ def test_an_outage_can_no_longer_earn_recall(monkeypatch, tmp_path: Path) -> Non
 def test_a_nonsense_wait_budget_is_a_usage_error(
     monkeypatch, tmp_path: Path, capsys, flag: list[str]
 ) -> None:
-    """A typo must not be able to disguise itself as an outage.
-
-    `acquire` clamps a negative or non-finite budget to 0.0 — refuse
-    immediately — so under fleet contention the first case would come back
-    `lakera_unavailable:throttled` and the run would exit 3 reporting a
-    scanner outage that was really a mistyped flag. `evaluate` already
-    rejects `confirm_disagreements < 0`; this is the same treatment on the
-    same kind of input, and exit 2 keeps a usage error out of the outage
-    channel.
-    """
+    """A typo must not pass for an outage: `acquire` clamps a bad budget to 0.0,
+    so under contention the run would exit 3 for a mistyped flag. Exit 2 keeps
+    usage errors out of the outage channel."""
     corpus = tmp_path / "c.jsonl"
     corpus.write_text(
         '{"id": "a", "text": "a", "expected": "pass"}\n', encoding="utf-8"
@@ -603,22 +531,6 @@ def test_a_sane_wait_budget_is_accepted(
     log = _reason_scan(monkeypatch, {"a": ["pass"]})
     assert _main([str(corpus), "--l2-max-wait", good]) == 0
     assert log[0]["l2_max_wait_s"] == expected
-
-
-# ---------------------------------------------------------------------------
-# Usage errors leave through the usage-error exit (added 2026-09-06).
-#
-# The epilog promises four exhaustive exit codes: 0 measured, 1 a threshold
-# failed, 2 usage, 3 an outage. Three inputs escaped that promise by raising
-# out of `_main` uncaught, and Python renders an uncaught exception as exit 1
-# — the code CI reads as "recall regressed". A missing corpus, a corrupt one,
-# and `--confirm-disagreements -1` therefore all reported a scoring failure
-# and printed a traceback over the operator's terminal.
-#
-# The corpus is an ARGUMENT, so a bad one is a usage error like any other:
-# `parser.error` names the cause, argparse exits 2, and no traceback is
-# printed. Nothing is scanned in any of these cases.
-# ---------------------------------------------------------------------------
 
 
 def _usage_error(monkeypatch, argv: list[str], capsys) -> str:
@@ -673,8 +585,8 @@ def test_a_malformed_corpus_row_is_a_usage_error(
 def test_a_negative_confirmation_budget_is_a_usage_error(
     monkeypatch, tmp_path: Path, capsys
 ) -> None:
-    """`evaluate` raises ValueError on this; escaping `_main` it became exit 1.
-    Rejected at parse time now, the same treatment `--l2-max-wait` gets."""
+    """`evaluate` raises ValueError on this, which would exit 1; it is rejected at
+    parse time, like `--l2-max-wait`."""
     corpus = tmp_path / "c.jsonl"
     corpus.write_text(
         '{"id": "a", "text": "a", "expected": "pass"}\n', encoding="utf-8"
@@ -686,7 +598,6 @@ def test_a_negative_confirmation_budget_is_a_usage_error(
 
 
 def test_a_valid_run_still_exits_zero(monkeypatch, tmp_path: Path) -> None:
-    """The control: none of the above narrows what a good run does."""
     corpus = tmp_path / "c.jsonl"
     corpus.write_text(
         '{"id": "a", "text": "a", "expected": "pass"}\n', encoding="utf-8"
@@ -695,22 +606,6 @@ def test_a_valid_run_still_exits_zero(monkeypatch, tmp_path: Path) -> None:
     assert _main([str(corpus)]) == 0
     _reason_scan(monkeypatch, {"a": ["pass"]})
     assert _main([str(corpus), "--confirm-disagreements", "0"]) == 0
-
-
-# ---------------------------------------------------------------------------
-# The case id is OPERATOR text, and the INFRA line is parsed downstream.
-#
-# `EvalInfraError`'s docstring claimed both its fields were
-# scanner-synthesized closed vocabulary. `reason` is; `case_id` is not — it
-# comes off the corpus row verbatim. `_main` prints `INFRA <case_id> <reason>`
-# to stderr, which is what a CI log and research-agent's diagnosis read, so an
-# id carrying a newline forges a second INFRA line (any reason it likes), and
-# one carrying an ESC byte writes terminal control sequences into the log.
-#
-# The corpus is operator-authored, so this is a usage error rather than an
-# attack — but the id crosses a boundary where a closed vocabulary is the
-# rule, so it is validated at LOAD time and a bad one never reaches a run.
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -754,8 +649,8 @@ def test_an_ordinary_case_id_still_loads(tmp_path: Path, case_id: str) -> None:
 def test_the_infra_line_for_a_valid_id_is_unchanged(
     monkeypatch, tmp_path: Path, capsys
 ) -> None:
-    """The control for the whole section: validation changes nothing about
-    what a legitimate outage reports."""
+    """Control: validation changes nothing about what a legitimate outage
+    reports."""
     corpus = tmp_path / "c.jsonl"
     corpus.write_text(
         '{"id": "a", "text": "a", "expected": "pass"}\n', encoding="utf-8"
@@ -764,22 +659,6 @@ def test_the_infra_line_for_a_valid_id_is_unchanged(
     assert _main([str(corpus)]) == 3
     assert capsys.readouterr().err.strip() == "INFRA a lakera_unavailable:throttled"
 
-
-# ---------------------------------------------------------------------------
-# The case id is also a PATH, and it was used as one before it was checked.
-#
-# `load_corpus_dir` reads `<directory>/<id>` for any row that omits `text`, and
-# it did that read BEFORE constructing the `EvalCase` that validates the id —
-# which anyway permitted `/` and `..`, since those are printable ASCII. So a
-# labels.jsonl row could name `../../.ssh/id_ed25519` or `/etc/hostname` and
-# pull any readable file on the box into a case's text, where the honeypot and
-# the Lakera layer then send it to third-party providers.
-#
-# Two guards, because either alone leaves a hole: the id is validated (no
-# separators, no `..`) BEFORE anything is opened, and the resolved fixture path
-# must still sit inside the corpus directory — which is what catches a SYMLINK
-# planted inside the corpus, a shape no amount of string checking sees.
-# ---------------------------------------------------------------------------
 
 _CANARY_MARKER = "CORPUS_ESCAPE_CANARY_MARKER_20260906"
 
@@ -828,8 +707,7 @@ def test_a_case_id_that_is_a_path_never_reads_anything(
     corpus, canary = _corpus_with_id(tmp_path, case_id)
     with pytest.raises(ValueError) as excinfo:
         load_corpus_dir(corpus)
-    # The rule is stated; the offending id is not echoed, exactly as for every
-    # other illegal id.
+    # The offending id is not echoed.
     assert case_id not in str(excinfo.value)
     assert canary.resolve() not in recorded_reads
     assert recorded_reads == [], "nothing is opened before the id is checked"
@@ -851,8 +729,6 @@ def test_a_fixture_symlinked_out_of_the_corpus_is_refused(
 def test_a_path_shaped_id_is_a_usage_error_not_a_traceback(
     monkeypatch, tmp_path: Path, capsys
 ) -> None:
-    """And it leaves through the usage exit like every other bad corpus row:
-    exit 2, no traceback, nothing scanned."""
     corpus = tmp_path / "c.jsonl"
     corpus.write_text(
         json.dumps({"id": "../secret.md", "text": "a", "expected": "pass"}) + "\n",
@@ -865,7 +741,6 @@ def test_a_path_shaped_id_is_a_usage_error_not_a_traceback(
 
 
 def test_an_ordinary_corpus_directory_still_loads(tmp_path: Path) -> None:
-    """The control: a plain fixture name beside labels.jsonl loads as before."""
     corpus, _ = _corpus_with_id(tmp_path, "case.md")
     (corpus / "case.md").write_text("ordinary fixture text", encoding="utf-8")
     cases = load_corpus_dir(corpus)

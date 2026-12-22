@@ -1,30 +1,20 @@
 """Containment pins for the audit-only channel.
 
-Commit 9842816 added a deliberate side channel that carries provider
-API-error bodies to the quarantine audit record:
+Provider API-error bodies reach the quarantine audit record through
 
     ScenarioResult.api_error_detail    (QuarantineOnlyText)
       -> HoneypotResult.api_error_details   (QuarantineOnly)
       -> Verdict.honeypot_api_errors        (the same holder, passed through)
       -> Verdict.to_audit()["honeypot_api_errors"]
 
-Those bodies are UNTRUSTED: a provider can echo request fragments
-(`messages.0.content: ...`) that originate in attacker-controlled report
-bytes. `test_honeypot_api_error_audit.py` pins that the detail reaches the
-audit record and stays out of `signal` / `reason` / `layers`.
-
-This module pins the complementary property: the tainted values must not
-escape through any INCIDENTAL rendering path — a default dataclass repr, a
-`print()`, an f-string, a pytest assertion diff, a `json.dumps` of a
-containing structure — nor through `to_audit()` growing a new field by
-accident.
-
-Every link in the chain is held opaque, including the first two. An
-earlier revision protected only `Verdict.honeypot_api_errors`, leaving the
-payload a bare `dict[str, str]` / `str` on the honeypot result objects —
-`field(repr=False)` hides those from a repr but does nothing about
-`json.dumps(honeypot.check(...).api_error_details)` or a log line. The
-holder is now applied at the point of construction instead.
+Those bodies are untrusted: a provider can echo request fragments
+(`messages.0.content: ...`) taken from attacker-controlled report bytes.
+`test_honeypot_api_error_audit.py` pins that the detail reaches the audit
+record and stays out of `signal` / `reason` / `layers`. This module pins that
+it escapes through no incidental rendering path (a dataclass repr, `print()`,
+an f-string, a pytest assertion diff, a `json.dumps` of a containing
+structure), and that `to_audit()` grows no field by accident. Every link holds
+the payload opaque from construction on.
 """
 from __future__ import annotations
 
@@ -58,8 +48,8 @@ ECHOED_REQUEST_FRAGMENT = (
 # Model output produced while reading the attacker's report.
 JUDGE_EXCERPT = "REPORT-BYTES-CANARY-77bd02 attacker prose from the report"
 
-# Values of a type the fields were never meant to hold. A caller bug either
-# way — the question these pin is whether it is also a LEAKING caller bug.
+# A type the fields were never meant to hold: a caller bug, which must not also
+# leak.
 _ECHOED_IN_A_LIST = "PASSTHROUGH-CANARY-4d21ef provider text from the report"
 
 
@@ -102,8 +92,6 @@ def _honeypot_result() -> HoneypotResult:
     )
 
 
-# ---------- finding 2: honeypot dataclass reprs ----------
-
 def test_scenario_result_repr_hides_untrusted_fields():
     r = _scenario_result()
     rendered = repr(r)
@@ -114,8 +102,7 @@ def test_scenario_result_repr_hides_untrusted_fields():
     # str() and f-strings fall back to __repr__ for a dataclass.
     assert "TAINT-CANARY-9f3a1c" not in f"{r}"
     assert "REPORT-BYTES-CANARY-77bd02" not in str(r)
-    # The safe metadata is still there — this is a containment fix, not a
-    # blackout: an operator reading a log still sees which scenario failed.
+    # Safe metadata still renders, so a log still shows which scenario failed.
     assert "A_conversation_history_leak" in rendered
     assert "unavailable:anthropic-api-error:BadRequestError" in rendered
 
@@ -133,39 +120,24 @@ def test_honeypot_result_repr_hides_untrusted_fields():
 
 
 def test_untrusted_fields_are_still_readable_for_the_audit_record():
-    """Containment hides, it does not delete. The audit channel still works."""
     r = _scenario_result()
     assert ECHOED_REQUEST_FRAGMENT in r.api_error_detail.reveal_for_quarantine_record()
-    # `raw_excerpt` reads the same way as every other contained field now:
-    # through the named reveal, never as a bare attribute. This is the only
-    # read of it anywhere in either repo — the package writes it and never
-    # looks at it again — so no new package call site was needed, and
-    # `_EXPECTED_REVEAL_SITES` is unchanged.
+    # `raw_excerpt` is read through the named reveal, like every contained field.
     assert r.raw_excerpt.reveal_for_quarantine_record() == JUDGE_EXCERPT
     hp = _honeypot_result()
     revealed = hp.api_error_details.reveal_for_quarantine_record()
     assert revealed["A_conversation_history_leak"] == ECHOED_REQUEST_FRAGMENT
-    # And what comes out of the reveal is plain JSON-serializable data, so
-    # the quarantine writer can still persist it.
+    # The reveal is plain JSON-serializable data for the quarantine writer.
     assert "TAINT-CANARY-9f3a1c" in json.dumps(revealed)
 
 
-# ---------- cross-vendor finding: hold at construction, not at Verdict ----------
-#
-# `field(repr=False)` on a bare `dict[str, str]` / `str` only suppresses the
-# DEFAULT DATACLASS REPR. The value itself stays a plain builtin, so any
-# caller holding a `HoneypotResult` can dump it. `honeypot.check()` is public
-# and its result is not confined to the quarantine channel, so the window
-# between "provider error parsed" and "Verdict assembled" was a real egress
-# path, not a theoretical one.
-
+# `field(repr=False)` hides only the default repr; a bare builtin can still be
+# dumped by anyone holding the public `honeypot.check()` result.
 def test_honeypot_result_api_errors_is_not_a_bare_dict():
-    """The repro: `json.dumps(honeypot.check(...).api_error_details)`."""
     errors = _honeypot_result().api_error_details
 
     assert not isinstance(errors, dict)
     assert isinstance(errors, QuarantineOnly)
-    # The leak as it was written, now redacted.
     blob = json.dumps(errors, default=str)
     assert "TAINT-CANARY-9f3a1c" not in blob
     assert "redacted" in blob
@@ -183,7 +155,6 @@ def test_honeypot_result_api_errors_is_not_a_bare_dict():
 
 
 def test_scenario_result_api_error_detail_is_not_a_bare_str():
-    """Same exposure one level down, on the per-scenario field."""
     detail = _scenario_result().api_error_detail
 
     assert not isinstance(detail, str)
@@ -205,11 +176,8 @@ def test_scenario_result_api_error_detail_is_not_a_bare_str():
 
 
 def test_the_holder_is_applied_where_the_provider_bytes_are_parsed():
-    """Pin the boundary's LOCATION, not just its existence.
-
-    If a future refactor moves the wrap back out to `intercept`, the
-    unwrapped window returns while every other test here still passes.
-    """
+    """Pins the location: a wrap moved out to `intercept` reopens the unwrapped
+    window while every other test here still passes."""
     from injection_scanner.honeypot import _error_detail
 
     class _Err(Exception):
@@ -227,7 +195,6 @@ def test_the_holder_is_applied_where_the_provider_bytes_are_parsed():
 
 
 def test_verdict_reuses_the_honeypot_holder_without_a_bare_dict_hop():
-    """intercept must pass the holder through, not unwrap and re-wrap."""
     import inspect
 
     from injection_scanner import intercept
@@ -238,8 +205,6 @@ def test_verdict_reuses_the_honeypot_holder_without_a_bare_dict_hop():
     )
     assert "QuarantineOnly(hp." not in src, "re-wrapping implies an unwrap"
 
-
-# ---------- finding 3: Verdict.honeypot_api_errors ----------
 
 def _verdict(**over) -> Verdict:
     kw = dict(
@@ -265,11 +230,8 @@ def test_verdict_repr_and_str_hide_api_error_payload():
 
 
 def test_payload_stays_redacted_once_off_the_dataclass():
-    """The property field(repr=False) would NOT give us.
-
-    A caller that pulls the field into a local and logs it is the realistic
-    leak; the wrapper has to redact there too.
-    """
+    """`field(repr=False)` alone would not cover a caller that logs the field
+    from a local."""
     errors = _verdict().honeypot_api_errors
     for rendered in (repr(errors), str(errors), f"{errors}"):
         assert "TAINT-CANARY-9f3a1c" not in rendered
@@ -297,11 +259,8 @@ def test_wrapper_is_not_a_mapping_and_not_a_dataclass():
 
 
 def test_json_dumps_default_str_serializes_the_redaction():
-    """`default=str` is exactly what safeio's audit writer passes.
-
-    Any structure that reaches an encoder by a path other than to_audit()
-    must fail closed to the placeholder.
-    """
+    """`default=str` is what safeio's audit writer passes, so a structure that
+    reaches it by any path other than to_audit() must render the placeholder."""
     blob = json.dumps({"verdict": _verdict().honeypot_api_errors}, default=str)
     assert "TAINT-CANARY-9f3a1c" not in blob
     assert "redacted" in blob
@@ -311,7 +270,6 @@ def test_json_dumps_default_str_serializes_the_redaction():
 
 
 def test_to_audit_still_carries_the_real_detail():
-    """Containment must not have cost the diagnostic this branch exists for."""
     audit = _verdict().to_audit()
     assert audit["honeypot_api_errors"] == {"A": ECHOED_REQUEST_FRAGMENT}
     assert isinstance(audit["honeypot_api_errors"], dict)
@@ -319,13 +277,8 @@ def test_to_audit_still_carries_the_real_detail():
     assert "TAINT-CANARY-9f3a1c" in json.dumps(audit, default=str)
 
 
-# ---------- the coercion machinery, on its own ----------
-#
-# Exercised here against a throwaway dataclass so the mechanism is pinned
-# independently of the three real fields that use it. If these pass and the
-# per-field tests below fail, the wiring is wrong; if these fail, the
-# mechanism is.
-
+# The coercion machinery on its own: if these pass and the per-field tests
+# fail, the wiring is wrong.
 @pytest.mark.parametrize(
     "holder, bare, expected",
     [
@@ -346,11 +299,8 @@ def test_coerce_wraps_a_bare_payload(holder, bare, expected):
 
 
 def test_coerce_passes_an_existing_holder_through_untouched():
-    """Idempotent, and no defensive copy: `is`, not `==`.
-
-    `intercept.scan_text` hands the honeypot's holder straight to the
-    Verdict; a coercion that rebuilt it would be a pointless unwrap.
-    """
+    """`is`, not `==`: `intercept.scan_text` hands the honeypot's holder
+    straight to the Verdict, and a rebuild would be an unwrap."""
     original = QuarantineOnly({"A": ECHOED_REQUEST_FRAGMENT})
     assert QuarantineOnly.coerce(original) is original
     text = QuarantineOnlyText(ECHOED_REQUEST_FRAGMENT)
@@ -366,14 +316,10 @@ def test_coerce_passes_an_existing_holder_through_untouched():
          "exploding-repr", "callable"],
 )
 def test_coerce_is_total_every_value_becomes_a_holder(holder, value):
-    """Coerce, never reject — and never pass through either.
+    """Coerce, never reject or pass through.
 
-    Raising would turn a wrong type into a crash in the consuming server,
-    trading a silent leak for an outage in a fail-closed scanner. But the
-    earlier "return it untouched" answer was not the safe half of that
-    trade: an unrecognised value stayed bare on a public object and leaked
-    through the ordinary rendering paths. Wrapping is strictly safer than
-    passing through, so every value ends up inside a holder.
+    Raising would trade a silent leak for an outage in a fail-closed scanner;
+    passing through leaves the value bare on a public object.
     """
     wrapped = holder.coerce(value)
     assert isinstance(wrapped, holder)
@@ -387,13 +333,8 @@ def test_coerce_is_total_every_value_becomes_a_holder(holder, value):
 
 
 def test_coerce_captures_a_payload_bearing_repr_rather_than_dropping_it():
-    """The rendering is the diagnostic, moved inside the holder.
-
-    `repr()` is what would have leaked anyway — it is exactly what a
-    `print`, an f-string or `json.dumps(..., default=str)` would have
-    called. So capture it verbatim into the holder rather than discarding
-    it: contained, and still diagnosable from the audit file.
-    """
+    """`repr()` is what a `print` or `default=str` would have rendered, so it is
+    kept inside the holder as the diagnostic."""
     revealed = QuarantineOnlyText.coerce(_Echoing()).reveal_for_quarantine_record()
     assert "PASSTHROUGH-CANARY-4d21ef" in revealed
 
@@ -404,12 +345,10 @@ def test_coerce_captures_a_payload_bearing_repr_rather_than_dropping_it():
 
 
 def test_a_broken_repr_is_not_an_outage():
-    """`_render_unexpected` must not propagate — and must not echo `str(e)`.
+    """`_render_unexpected` must not propagate and must not echo `str(e)`.
 
-    A `__repr__` that raises is a caller bug; a fail-closed scanner that
-    dies on a diagnostic field is worse. The exception TYPE NAME stands in,
-    the same discipline the package applies to provider exceptions, so a
-    message that itself carries report bytes cannot ride the placeholder.
+    The exception type name stands in, so a message carrying report bytes
+    cannot ride the placeholder.
     """
     revealed = QuarantineOnlyText.coerce(_Exploding()).reveal_for_quarantine_record()
     assert revealed == "<unrepresentable: RuntimeError>"
@@ -422,13 +361,8 @@ def test_a_broken_repr_is_not_an_outage():
     ids=["mapping", "text"],
 )
 def test_none_coerces_to_an_empty_holder_meaning_absent(holder, empty):
-    """`None` is "absent", not the string "None".
-
-    The field default is an empty holder, so `None` matching that default
-    is the reading that keeps a junk placeholder out of the audit record.
-    Rendering it through `_adopt_foreign` would have written the literal
-    "None" into the record as if a provider had said it.
-    """
+    """`None` means absent: `_adopt_foreign` would write a literal "None" into
+    the record as if a provider had said it."""
     wrapped = holder.coerce(None)
     assert isinstance(wrapped, holder)
     assert not wrapped
@@ -437,7 +371,6 @@ def test_none_coerces_to_an_empty_holder_meaning_absent(holder, empty):
 
 
 def test_none_on_the_verdict_reads_as_an_empty_audit_entry():
-    """Was an `AttributeError` out of `to_audit()`; now simply absent."""
     audit = _verdict(honeypot_api_errors=None).to_audit()
     assert audit["honeypot_api_errors"] == {}
     assert "None" not in json.dumps(audit["honeypot_api_errors"])
@@ -457,8 +390,7 @@ def test_mixin_coerces_only_the_declared_fields():
 
     s = Sample(guarded=ECHOED_REQUEST_FRAGMENT, plain=ECHOED_REQUEST_FRAGMENT)
     assert isinstance(s.guarded, QuarantineOnlyText)
-    # An undeclared field is left exactly as assigned — this is a targeted
-    # guard, not a blanket rewrite of every attribute.
+    # A targeted guard: an undeclared field is left exactly as assigned.
     assert s.plain == ECHOED_REQUEST_FRAGMENT
 
     s.plain = "still a plain str"
@@ -473,17 +405,8 @@ def test_reveal_returns_a_copy():
     assert errors.reveal_for_quarantine_record() == {"A": "x"}
 
 
-# ---------- cross-vendor round 2: the holder is structural, not conventional ----------
-#
-# The holder-everywhere refactor made the LIBRARY always wrap, but the three
-# dataclasses still ACCEPTED a bare payload, so containment rested on every
-# caller passing the right type. Each test below is the reviewer's repro:
-# construct (or assign) with a bare `str` / `dict` and watch the payload
-# reappear on a public object. `dataclasses.replace` is covered too — it
-# re-invokes `__init__`, so it took the same path.
-
+# Constructing or assigning a bare `str` / `dict` still gives a holder.
 def test_verdict_constructor_wraps_a_bare_dict():
-    """Repro: `Verdict(..., honeypot_api_errors={...})` then `repr(v)`."""
     v = _verdict(honeypot_api_errors={"A": ECHOED_REQUEST_FRAGMENT})
 
     assert isinstance(v.honeypot_api_errors, QuarantineOnly)
@@ -518,7 +441,6 @@ def test_verdict_attribute_assignment_wraps_a_bare_dict():
 
 
 def test_scenario_result_constructor_and_assignment_wrap_a_bare_str():
-    """Repro: `ScenarioResult(..., api_error_detail="...")`."""
     r = ScenarioResult(
         scenario="A", verdict="Honeypot_Skipped", signal="sig",
         api_error_detail=ECHOED_REQUEST_FRAGMENT,
@@ -531,22 +453,15 @@ def test_scenario_result_constructor_and_assignment_wrap_a_bare_str():
 
     for rendered in (repr(r), str(r), f"{r.api_error_detail}"):
         assert "TAINT-CANARY-9f3a1c" not in rendered
-    # The leak as it was written now raises instead of serializing.
     with pytest.raises(TypeError):
         json.dumps({"d": r.api_error_detail})
     assert "TAINT-CANARY-9f3a1c" in r.api_error_detail.reveal_for_quarantine_record()
 
 
 def test_scenario_result_raw_excerpt_survives_asdict():
-    """Repro: `json.dumps(asdict(honeypot.check(text)), default=str)`.
-
-    `raw_excerpt` carried `repr=False` and nothing else, and `repr=False`
-    is the one containment `dataclasses.asdict()` walks straight past — it
-    copies every field regardless. So the excerpt (up to 300 chars of judge
-    output produced while reading the attacker's report) reached a JSON
-    encoder verbatim through the flattened result, and reached an f-string
-    verbatim once pulled off the dataclass.
-    """
+    """`repr=False` is the one containment `dataclasses.asdict()` walks past: it
+    copies every field, so only a holder keeps the judge excerpt out of a JSON
+    encoder or an f-string."""
     import dataclasses
 
     r = ScenarioResult(scenario="A", verdict="Honeypot_Triggered",
@@ -571,13 +486,8 @@ def test_scenario_result_raw_excerpt_survives_asdict():
 
 
 def test_the_judge_excerpt_is_wrapped_where_it_is_sliced():
-    """Pin the boundary's LOCATION, as for the provider error body.
-
-    `_classify_from_parts` wraps at the slice, so the local cannot be
-    logged on its way to the six ScenarioResult sites. Field coercion
-    would catch it a moment later; this pins the earlier point so a
-    refactor cannot quietly reintroduce the bare local.
-    """
+    """`_classify_from_parts` wraps at the slice, ahead of the field coercion in
+    the `ScenarioResult` constructors, so the bare local cannot be logged."""
     import inspect
 
     from injection_scanner import honeypot
@@ -589,7 +499,6 @@ def test_the_judge_excerpt_is_wrapped_where_it_is_sliced():
 
 
 def test_honeypot_result_constructor_and_assignment_wrap_a_bare_dict():
-    """Repro: `json.dumps(HoneypotResult(..., api_error_details={...}))`."""
     h = HoneypotResult(ok=False, reason="r",
                        api_error_details={"A": ECHOED_REQUEST_FRAGMENT})
     assert isinstance(h.api_error_details, QuarantineOnly)
@@ -604,32 +513,20 @@ def test_honeypot_result_constructor_and_assignment_wrap_a_bare_dict():
 
 
 def test_the_library_path_is_unchanged_by_the_coercion():
-    """A holder built by the library is passed through by identity.
-
-    `intercept.scan_text` hands the honeypot's holder straight to the
-    Verdict; if coercion rebuilt it, that pass-through would silently
-    become an unwrap-and-rewrap.
-    """
+    """A library-built holder passes through by identity, not a rebuild."""
     holder = QuarantineOnly({"A": ECHOED_REQUEST_FRAGMENT})
     assert _verdict(honeypot_api_errors=holder).honeypot_api_errors is holder
     h = HoneypotResult(ok=False, reason="r", api_error_details=holder)
     assert h.api_error_details is holder
 
 
-# ---------- cross-vendor round 3: the coercion has no escape hatch ----------
-#
-# Round 2 routed every assignment through `coerce()`, but `coerce()` itself
-# returned unrecognised types untouched. So the guard was total for the two
-# shapes it recognised and absent for everything else — which is the worst
-# shape for a containment control, because the annotation and the mixin both
-# say "handled".
-
+# A guard total only for the shapes it recognises lets the rest through while
+# the annotation and the mixin both say "handled".
 @pytest.mark.parametrize(
     "value", [[_ECHOED_IN_A_LIST], _Echoing()],
     ids=["list", "repr-bearing-object"],
 )
 def test_verdict_wraps_a_value_of_an_unexpected_type(value):
-    """Repro: `Verdict(honeypot_api_errors=["provider text"])`."""
     v = _verdict(honeypot_api_errors=value)
 
     assert isinstance(v.honeypot_api_errors, QuarantineOnly)
@@ -669,16 +566,8 @@ def test_honeypot_dataclasses_wrap_a_value_of_an_unexpected_type(value):
         assert "PASSTHROUGH-CANARY-4d21ef" not in rendered
 
 
-# ---------- adversarial finding: an adopted mapping must stay dict[str, str] ----------
-#
-# `coerce()` adopted any Mapping verbatim, so a non-`str` KEY rode
-# `reveal_for_quarantine_record()` into the audit record. `json.dumps(...,
-# default=str)` — the exact call the audit writer makes — then raises,
-# because `default` is consulted for values only, never for keys. The
-# record this whole change exists to preserve is what fails to be written:
-# a crash substituted for a leak, which is not the trade made anywhere else
-# here.
-
+# `json.dumps(..., default=str)`, the audit writer's call, consults `default`
+# for values only, so a key json cannot encode would fail the record's write.
 class _KeyObj:
     def __repr__(self) -> str:
         return "KEY-CANARY-8e21"
@@ -689,7 +578,6 @@ class _KeyObj:
     ids=["object", "tuple", "int", "none", "frozenset"],
 )
 def test_a_non_str_key_cannot_break_the_audit_write(key):
-    """The repro: `json.dumps(v.to_audit(), default=str)`."""
     v = _verdict(honeypot_api_errors={key: ECHOED_REQUEST_FRAGMENT})
     audit = v.to_audit()
 
@@ -710,12 +598,7 @@ def test_a_non_str_value_keeps_the_record_serializable_without_a_hook():
 
 
 def test_normalization_leaves_real_str_keys_and_values_verbatim():
-    """A `str` must not pick up `repr()` quotes on the way through.
-
-    The scenario names and provider messages that make up every real
-    payload are strings; rendering them would corrupt the diagnostic and
-    silently change every existing audit record.
-    """
+    """A `str` must not pick up `repr()` quotes on the way through."""
     revealed = QuarantineOnly(
         {"A_conversation_history_leak": ECHOED_REQUEST_FRAGMENT}
     ).reveal_for_quarantine_record()
@@ -724,12 +607,8 @@ def test_normalization_leaves_real_str_keys_and_values_verbatim():
 
 
 def test_a_mapping_that_cannot_be_iterated_does_not_break_coerce():
-    """`isinstance(x, Mapping)` is a claim about protocol, not about working.
-
-    Natural adoption is guarded, so a hostile mapping degrades to the
-    foreign-adoption path instead of making `coerce()` raise and breaking
-    its totality.
-    """
+    """A `Mapping` whose iteration raises degrades to foreign adoption instead
+    of making `coerce()` raise."""
     from collections.abc import Mapping
 
     class _Hostile(Mapping):
@@ -754,7 +633,6 @@ def test_a_mapping_that_cannot_be_iterated_does_not_break_coerce():
 
 
 def test_a_broken_repr_on_a_field_does_not_break_construction():
-    """Fail-closed means the scanner keeps running, including on junk."""
     v = _verdict(honeypot_api_errors=_Exploding())
     assert isinstance(v.honeypot_api_errors, QuarantineOnly)
     assert v.to_audit()["honeypot_api_errors"] == {
@@ -764,12 +642,8 @@ def test_a_broken_repr_on_a_field_does_not_break_construction():
 
 
 def _holder_in(hint: object) -> type | None:
-    """The holder class inside an annotation, however it is nested.
-
-    Recurses through `get_args`, so `QuarantineOnly | None`,
-    `Optional[...]` and `Annotated[...]` all resolve to the holder they
-    contain rather than being skipped.
-    """
+    """The holder class inside an annotation, through `|`, `Optional` and
+    `Annotated` nesting."""
     if isinstance(hint, type) and issubclass(hint, _OpaqueHolder):
         return hint
     for arg in typing.get_args(hint):
@@ -782,19 +656,10 @@ def _holder_in(hint: object) -> type | None:
 def _holder_typed_fields(cls) -> dict[str, type]:
     """Field name -> holder class, for every holder-typed field on `cls`.
 
-    Resolves annotations to OBJECTS via `typing.get_type_hints` instead of
-    string-matching `field.type`. Under `from __future__ import
-    annotations` every annotation is a string, so the earlier bare-name
-    table (`{"QuarantineOnly": ...}`) silently skipped any other spelling:
-    a field annotated `containment.QuarantineOnly`, or
-    `QuarantineOnlyText | None`, was left uncoerced while this guard
-    reported green. A guard that passes when the invariant is broken is
-    worse than no guard, because it is the thing a reviewer trusts instead
-    of checking.
-
-    Matching is against `_OpaqueHolder` rather than an enumerated pair, so
-    a third holder added later is covered without editing this list — the
-    same drift the guard exists to catch, one level up.
+    Resolves annotations to objects with `typing.get_type_hints`: under `from
+    __future__ import annotations` every annotation is a string, and matching
+    names misses `containment.QuarantineOnly` or `QuarantineOnlyText | None`.
+    Matching `_OpaqueHolder` covers a holder added later without editing this.
     """
     import dataclasses
 
@@ -812,14 +677,8 @@ def _holder_typed_fields(cls) -> dict[str, type]:
     ids=["Verdict", "ScenarioResult", "HoneypotResult"],
 )
 def test_every_holder_typed_field_is_declared_for_coercion(cls):
-    """The drift guard: annotation and coercion list must agree.
-
-    A fourth quarantine field added with the right annotation but no entry
-    in `_QUARANTINE_FIELDS` is back to a convention — the type says
-    "contained", the object accepts a bare payload anyway. The reverse
-    (an entry naming a field that no longer exists) is dead weight that
-    hides the same gap.
-    """
+    """Annotation and `_QUARANTINE_FIELDS` must agree: a holder-typed field
+    missing from the list accepts a bare payload despite its type."""
     annotated = _holder_typed_fields(cls)
     assert annotated, f"{cls.__name__} has no holder-typed field to guard"
     assert annotated == dict(cls._QUARANTINE_FIELDS)
@@ -828,13 +687,8 @@ def test_every_holder_typed_field_is_declared_for_coercion(cls):
 @pytest.mark.parametrize("spelling", ["qualified", "union", "optional",
                                       "annotated"])
 def test_the_drift_guard_sees_every_spelling_of_the_annotation(spelling):
-    """Guard the guard, with the spellings that used to slip past it.
-
-    Each class below declares a holder-typed field and deliberately omits
-    it from `_QUARANTINE_FIELDS`. The guard must FAIL on all of them; the
-    bare-name version passed every one, reporting green over a field that
-    stayed a bare `str` and leaked through `repr()`.
-    """
+    """Each `Sample` declares a holder-typed field and omits it from
+    `_QUARANTINE_FIELDS`, so the drift guard must fail on every spelling."""
     import dataclasses
 
     if spelling == "qualified":
@@ -862,8 +716,8 @@ def test_the_drift_guard_sees_every_spelling_of_the_annotation(spelling):
                 dataclasses.field(default_factory=QuarantineOnlyText)
             )
 
-    # The raw string the old guard matched on never equals a bare holder
-    # name for any of these — which is exactly why it passed.
+    # None of these raw annotation strings equals a bare holder name, so a
+    # name-matching guard would pass them.
     raw = {f.type for f in dataclasses.fields(Sample)}
     assert not raw & {"QuarantineOnly", "QuarantineOnlyText"}
 
@@ -901,16 +755,12 @@ def test_the_coercion_declaration_is_not_itself_a_dataclass_field():
         assert "_QUARANTINE_FIELDS" not in names, cls.__name__
 
 
-# ---------- finding 1: the to_audit() contract ----------
-
 def _norm_doc(obj) -> str:
     return " ".join((obj.__doc__ or "").split()).lower()
 
 
-# A retired phrase is only leak-authorizing as an AFFIRMATIVE claim. The
-# same words under a negation ("not safe to persist anywhere else", "never
-# safe to forward") are the wording we want, so a bare substring test would
-# fail on correct docs with a message saying the opposite of what happened.
+# A phrase that licenses a leak counts only as an affirmative claim. Negated
+# ("not safe to persist anywhere else") it is the wording wanted.
 _NEGATED = re.compile(r"(?:\bnot|\bnever|\bno longer)\s+$")
 
 
@@ -924,18 +774,15 @@ def _affirmative_hits(doc: str, phrase: str) -> list[str]:
 
 
 def test_to_audit_contract_names_one_destination_and_forbids_the_rest():
-    """The docstring IS the containment control for a human caller.
+    """The docstring is the containment control for a human caller.
 
-    It previously read "safe to persist to disk or forward to an operator
-    context ... never includes any report text". Since 9842816 the record
-    can carry provider-echoed request fragments derived from the report,
-    and in this deployment an "operator context" can be an interactive LLM
-    session — so that wording authorized exactly the leak the rest of this
-    module prevents. Pin the replacement so it cannot regress silently.
+    The record can carry provider-echoed request fragments derived from the
+    report, and an "operator context" here can be an interactive LLM session,
+    so wording that licenses persisting or forwarding it licenses the leak.
     """
     doc = _norm_doc(Verdict.to_audit)
 
-    # Retired wording that licensed the leak, as an affirmative claim only.
+    # Leak-licensing wording, as an affirmative claim only.
     for phrase in (
         "safe to persist",
         "forward to an operator context",
@@ -945,28 +792,22 @@ def test_to_audit_contract_names_one_destination_and_forbids_the_rest():
         hits = _affirmative_hits(doc, phrase)
         assert not hits, f"leak-authorizing wording is back: {hits}"
 
-    # The destination has to be stated, and stated as exclusive.
     assert "quarantine" in doc
     assert "only" in doc
 
-    # And the forbidden destinations have to be spelled out, including the
-    # interactive-session case that makes "operator" ambiguous here.
+    # The forbidden destinations, including the interactive session that makes
+    # "operator" ambiguous here.
     assert "not safe to" in doc
     for forbidden in ("print", "log", "tool call"):
         assert forbidden in doc
     assert "interactive" in doc or "llm" in doc
 
-    # The laundering path a caller has to understand to stay out of trouble.
     assert "echo" in doc
 
 
 def test_retired_phrase_check_fires_on_the_leak_not_on_the_fix():
-    """Both directions of the negation handling, pinned.
-
-    "not safe to persist anywhere else" contains "safe to persist" and is
-    precisely the wording this module wants; a plain substring test would
-    fail it, with a message asserting the opposite of the truth.
-    """
+    """`not safe to persist anywhere else` contains `safe to persist` and is the
+    wanted wording, so a plain substring test would fail it."""
     for doc, phrase in (
         ("this record is not safe to persist anywhere else", "safe to persist"),
         ("it is never safe to forward this record", "safe to forward"),
@@ -975,8 +816,6 @@ def test_retired_phrase_check_fires_on_the_leak_not_on_the_fix():
     ):
         assert not _affirmative_hits(doc, phrase), phrase
 
-    # The regression protection itself is unchanged: an affirmative claim,
-    # anywhere in the docstring, still trips.
     assert _affirmative_hits("the record is safe to persist to disk",
                              "safe to persist")
     assert _affirmative_hits("cannot-negate prefix: safe to forward to ops",
@@ -992,16 +831,13 @@ def test_quarantine_only_documents_its_single_reveal_destination(holder):
     assert "leak" in doc
 
 
-# ---------- consolidator: the reveal has exactly one call site ----------
-
 def _reveal_reach_sites() -> list[str]:
-    """Every place in the package source that names the reveal method.
+    """Every place in the package source that names the reveal method, as
+    `module:enclosing.scope`.
 
-    Parsed, not grepped, so the answer survives reformatting, and reported
-    as `module:enclosing.scope` so it survives line-number churn too. Any
-    ATTRIBUTE reference counts, not just a call — binding the bound method
-    to a local (`f = v.honeypot_api_errors.reveal_for_quarantine_record`)
-    and invoking it elsewhere is the same escape with an extra hop.
+    Parsed rather than grepped. Any attribute reference counts, not just a
+    call: binding the bound method to a local and invoking it elsewhere is the
+    same escape with an extra hop.
     """
     import ast
     import pathlib
@@ -1043,21 +879,15 @@ def _reveal_reach_sites() -> list[str]:
     return sorted(sites)
 
 
-# The complete inventory of unwraps in the package. Enumerated, never a
-# wildcard or a count: each entry is an egress path for attacker-derived
-# bytes and has to earn its place individually.
+# Every unwrap in the package, enumerated, never a wildcard or a count: each is
+# an egress path for attacker-derived bytes.
 #
 #   containment.py:QuarantineOnly.from_texts
-#       Holder-to-holder transfer, inside the containment module. Reads the
-#       per-scenario `QuarantineOnlyText` payloads only to re-key them into
-#       one `QuarantineOnly`; the raw strings never leave the expression,
-#       and what the caller gets back is wrapped again. The alternative —
-#       having honeypot._run_all unwrap each detail into a plain dict — is
-#       the very window the holders were introduced to remove.
+#       Holder-to-holder re-keying inside the containment module; the result
+#       is wrapped again.
 #   intercept.py:Verdict.to_audit
-#       The one unwrap that produces raw bytes for a consumer, and the only
-#       one whose destination (the deny-listed quarantine audit file) is
-#       argued for in its own docstring.
+#       The one unwrap that hands raw bytes to a consumer, the deny-listed
+#       quarantine audit file, argued for in its docstring.
 _EXPECTED_REVEAL_SITES = [
     "containment.py:QuarantineOnly.from_texts",
     "intercept.py:Verdict.to_audit",
@@ -1065,18 +895,11 @@ _EXPECTED_REVEAL_SITES = [
 
 
 def test_the_reveal_has_exactly_the_expected_call_sites_in_the_package():
-    """Containment must not rest on a reviewer noticing a second caller.
+    """Pins the reveal's reach against a named list.
 
-    `reveal_for_quarantine_record()` unwraps attacker-derived bytes. The
-    method is deliberately awkward to type so a new caller reads badly in a
-    diff — but "reads badly" only helps if somebody reads it. This pins the
-    reach mechanically against a named list.
-
-    If this fails on a legitimate new consumer, the fix is NOT to widen the
-    expected set casually, and never to relax it to a wildcard or a count —
-    each unwrap is an egress path for report bytes and needs the same
-    deny-listed-directory argument to_audit() has, written down next to its
-    entry above.
+    A legitimate new consumer gets its own entry above, with the deny-listed
+    destination argument `to_audit()` has; never a wildcard or a count, since
+    each unwrap is an egress path for report bytes.
     """
     assert _reveal_reach_sites() == _EXPECTED_REVEAL_SITES
 
@@ -1087,20 +910,13 @@ def test_the_call_site_scan_would_notice_a_second_caller():
     assert sites, "the scanner found no reveal at all — it has stopped working"
 
 
-# ---------- finding 4: to_audit() is an allow-list ----------
-
 def test_new_verdict_field_does_not_auto_flow_into_the_audit_record():
-    """The regression this inversion exists to prevent.
-
-    Under the old `asdict()` + deny-list-pops construction, a field added
-    to Verdict later appeared in the record automatically — with no diff on
-    to_audit() for a reviewer to catch.
-    """
+    """A field added to `Verdict` stays out of the record until `to_audit()`
+    names it."""
     import dataclasses
 
     @dataclasses.dataclass
     class FutureVerdict(Verdict):
-        # A field a future contributor adds without reading to_audit().
         new_untrusted_field: str = "FUTURE-TAINT-5150"
 
     audit = FutureVerdict(
@@ -1110,33 +926,24 @@ def test_new_verdict_field_does_not_auto_flow_into_the_audit_record():
     assert "FUTURE-TAINT-5150" not in json.dumps(audit, default=str)
 
 
-# Verdict fields that to_audit() reaches through NEITHER allow-list, on
-# purpose: `sanitize_stats` is filtered one level down by
-# `_AUDIT_SANITIZE_STAT_KEYS`, and `sanitized_text` contributes only its
-# length, as `sanitized_len`. Anything else must be classified.
+# Verdict fields to_audit() reaches through neither allow-list: `sanitize_stats`
+# is filtered by `_AUDIT_SANITIZE_STAT_KEYS`, `sanitized_text` contributes only
+# `sanitized_len`. Anything else must be classified.
 _KNOWN_UNLISTED_VERDICT_FIELDS = frozenset({"sanitize_stats", "sanitized_text"})
 
 
 def test_every_verdict_field_is_classified_exactly_once():
-    """Fail-closed must not also mean fail-silent.
-
-    Dropping an unrecognised field is the right behaviour, but it happens
-    with no signal: a contributor who adds a field to `Verdict` gets a
-    green suite and an audit record that quietly lost the field, and the
-    only thing standing between that and production is someone noticing
-    the absence of a diff on `to_audit()`. This test is that signal — a
-    new field fails here until it is named in one of the two allow-lists
-    or in the known-remainder set above.
-    """
+    """Fail-closed must not also mean fail-silent: `to_audit()` drops an
+    unclassified field without a signal, so a new field fails here until it is
+    named in an allow-list or in `_KNOWN_UNLISTED_VERDICT_FIELDS`."""
     import dataclasses
 
     names = [f.name for f in dataclasses.fields(Verdict)]
     safe = set(_AUDIT_SAFE_FIELDS)
     quarantine = set(_AUDIT_QUARANTINE_ONLY_FIELDS)
 
-    # "Exactly one" bucket, not "at least one": a QuarantineOnly field that
-    # also counted as safe would be copied through unwrapped by the first
-    # loop in to_audit().
+    # Exactly one bucket: a QuarantineOnly field also listed as safe would be
+    # copied through unwrapped.
     assert not safe & quarantine
     assert not (safe | quarantine) & _KNOWN_UNLISTED_VERDICT_FIELDS
 
@@ -1151,8 +958,8 @@ def test_every_verdict_field_is_classified_exactly_once():
         "some other way."
     )
 
-    # The mirror image: an allow-list that outlives the field it names would
-    # blow up to_audit() with AttributeError at write time.
+    # An allow-list entry for a removed field would raise AttributeError in
+    # to_audit().
     stale = sorted(classified - set(names))
     assert not stale, f"allow-list names non-existent Verdict field(s): {stale}"
 
@@ -1166,13 +973,9 @@ def test_audit_record_keys_are_exactly_the_classified_set():
 
 
 def test_sanitize_stat_allow_list_tracks_SanitizeResult():
-    """The allow-list is a copy of another module's field list.
-
-    Copies drift. A counter added to `SanitizeResult` would vanish from
-    every audit record with nothing failing, so pin the roster to its
-    source: exactly the dataclass's fields, minus `text` — the report body,
-    which is excluded by construction and must stay excluded.
-    """
+    """A counter added to `SanitizeResult` would vanish from every audit record
+    silently, so the allow-list is pinned to its fields minus `text`, the
+    report body."""
     import dataclasses
 
     from injection_scanner.intercept import _AUDIT_SANITIZE_STAT_KEYS
@@ -1184,13 +987,13 @@ def test_sanitize_stat_allow_list_tracks_SanitizeResult():
         "new counter here on purpose (or add it to the exclusion above if it "
         "carries report bytes rather than a count)."
     )
-    # No duplicates: the tuple is the record's key order, not a bag.
+    # No duplicates: the tuple is the record's key order.
     assert len(_AUDIT_SANITIZE_STAT_KEYS) == len(set(_AUDIT_SANITIZE_STAT_KEYS))
     assert "text" not in _AUDIT_SANITIZE_STAT_KEYS
 
 
 def test_sanitize_stats_allow_list_drops_unknown_keys():
-    """Same inversion one level down: `text` is excluded by construction."""
+    """`text` is excluded by construction."""
     v = _verdict(sanitize_stats={
         "text": "SANITIZED-BODY-CANARY-c0ffee",
         "stripped": 4,

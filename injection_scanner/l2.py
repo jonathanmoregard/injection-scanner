@@ -1,13 +1,9 @@
-"""
-Layer 2: a panel of hosted prompt-injection classifiers, FAIL-CLOSED.
+"""Layer 2: a panel of hosted prompt-injection classifiers, failing closed.
 
-Every vendor in `VENDORS` classifies the same text, concurrently (wall time is
-the slowest vendor's wait, not the sum). Each answer is a VERDICT
-(`pass` or `<vendor>:prompt_attack`) or a SHORTFALL
-(`<vendor>_unavailable:<condition>`).
-
-Decision, with `floor` = `INJECTION_SCANNER_L2_MIN_VERDICTS` (default 2,
-clamped to [1, number of vendors]):
+Every vendor in `VENDORS` classifies the same text concurrently. Each answer is
+a verdict (`pass` or `<vendor>:prompt_attack`) or a shortfall
+(`<vendor>_unavailable:<condition>`). With `floor` =
+`INJECTION_SCANNER_L2_MIN_VERDICTS`, clamped to [1, number of vendors]:
 
   verdicts >= floor
       any prompt_attack -> FLAGGED      (reason: first flag, registry order)
@@ -17,17 +13,14 @@ clamped to [1, number of vendors]):
                         -> DEGRADED_QUOTA (reason: first shortfall)
       otherwise         -> UNAVAILABLE  (reason: first non-quota shortfall)
 
-Quota-class is exact membership in `<vendor>_unavailable:HTTPError:429` and
-`<vendor>_unavailable:throttled` for that same vendor — no prefix matching,
-no status parsing. The caller (`intercept.scan_text`) sends FLAGGED and
-DEGRADED_QUOTA to strict L3/L4 arbitration and rejects UNAVAILABLE.
+Quota-class is exactly `<vendor>_unavailable:HTTPError:429` or
+`<vendor>_unavailable:throttled` for that same vendor. `intercept.scan_text`
+sends FLAGGED and DEGRADED_QUOTA to L3/L4 arbitration and rejects UNAVAILABLE.
 
-Invariant 3: an exception inside an adapter is that vendor's outage,
-`<vendor>_unavailable:unhandled:<ExcType>`, never an escape. Closed
-vocabulary: a result that is not a well-formed verdict and whose reason is not
-in the vendor's own `<vendor>_unavailable:` namespace becomes
-`<vendor>_unavailable:bad-result`, so no adapter bug can carry free text (or
-another vendor's reason) across the scanner boundary.
+An adapter exception is that vendor's outage (`unhandled:<ExcType>`). A result
+that is neither a well-formed verdict nor in the vendor's own
+`<vendor>_unavailable:` namespace becomes `<vendor>_unavailable:bad-result`, so
+no adapter bug can carry free text across the scanner boundary.
 """
 from __future__ import annotations
 
@@ -128,7 +121,7 @@ def _run_one(
 ) -> VendorResult:
     try:
         r = check(text, max_wait_s=max_wait_s)
-    except Exception as e:  # noqa: BLE001 — Invariant 3: reduce to reject
+    except Exception as e:  # noqa: BLE001 — an adapter fault is that vendor's outage
         return VendorResult(
             ok=False, reason=f"{vendor}_unavailable:unhandled:{type(e).__name__}"
         )
@@ -210,23 +203,15 @@ def run(
 
 # ---------- readiness: can each vendor be asked at all? ----------
 #
-# Deterministic and offline, for the boot smoke. No vendor call, no limiter
-# token, no breaker read: whether a vendor is UP is the scan path's question,
-# answered per scan, fail-closed and agent-readable. Readiness answers only
-# what refusing at boot is worth refusing on — setup errors that would fail
-# every scan.
+# Offline, for the boot smoke: no vendor call, limiter token or breaker read.
+# Readiness covers only setup errors that would fail every scan; whether a
+# vendor is up is decided per scan.
 #
-# Adapter contract: a vendor module MAY define
-#
-#     def ready() -> str | None
-#
-# returning `None` when a call could be sent, else the closed
-# `<vendor>_unavailable:<condition>` reason its `check` would return before
-# sending (credential and endpoint/config resolution). It must not touch the
-# network. The limiter directory is checked here, once for every vendor,
-# because `vendor_http.paced_post` is shared. An adapter WITHOUT `ready` is
-# `<vendor>_unavailable:not-implemented`: readiness that cannot be vouched for
-# is not readiness.
+# An adapter may define `ready() -> str | None`: `None` when a call could be
+# sent, else the `<vendor>_unavailable:<condition>` reason `check` would return
+# before sending, without touching the network. One without it is
+# `not-implemented`. The limiter directory is checked here for every vendor,
+# because `vendor_http.paced_post` is shared.
 
 
 def _limiter_ready(vendor: str) -> str | None:
@@ -252,7 +237,7 @@ def _vendor_ready(vendor: str) -> str | None:
         return f"{vendor}_unavailable:not-implemented"
     try:
         reason = adapter_ready()
-    except Exception as e:  # noqa: BLE001 — Invariant 3, as in `_run_one`
+    except Exception as e:  # noqa: BLE001 — as in `_run_one`
         return f"{vendor}_unavailable:unhandled:{type(e).__name__}"
     if reason is None:
         return _limiter_ready(vendor)

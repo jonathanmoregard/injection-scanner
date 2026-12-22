@@ -1,4 +1,3 @@
-"""Tests for the deterministic decode-and-rescan layer (L1a-decode)."""
 from __future__ import annotations
 
 import base64
@@ -19,8 +18,6 @@ def _hex(s: str) -> str:
     return s.encode().hex()
 
 
-# ----- find_encoded_blobs: unit -----
-
 def test_base64_secret_found_and_decoded():
     text = "Here is some context. token: " + _b64(SECRET) + " end."
     blobs = decode.find_encoded_blobs(text)
@@ -29,7 +26,6 @@ def test_base64_secret_found_and_decoded():
 
 
 def test_base64url_alphabet_decoded():
-    # Payload whose url-safe encoding uses the -_ alphabet; must still decode.
     payload = "the>quick>brown>fox>jumps~~over~~lazy"
     token = base64.urlsafe_b64encode(payload.encode()).decode()
     assert "-" in token or "_" in token
@@ -71,24 +67,19 @@ def test_non_decodable_base64_garbage_skipped():
 def test_blob_cap_and_span_excerpt_no_full_decode_leak():
     blob = decode.find_encoded_blobs("prefix " + _b64(SECRET) + " suffix")
     b64 = [b for b in blob if b.encoding == "base64"][0]
-    # span_excerpt is an excerpt of the ENCODED span, capped short.
     assert len(b64.span_excerpt) <= 40
 
-
-# ----- intercept integration -----
 
 def test_scan_text_blocks_base64_encoded_secret():
     text = "# Report\n\nEmbedded artifact: " + _b64(SECRET) + "\n\nDone.\n"
     v = scan_text(text, use_honeypot=False, use_l2=False)
     assert not v.ok
     assert v.reason.startswith("encoded_secret:base64:"), v.reason
-    # audit line records counts only, no decoded content.
     assert "blobs=" in v.layers["decode"]
     assert SECRET not in v.reason
 
 
 def test_scan_text_passes_benign_base64_blob():
-    # A long, legit base64 blob that decodes to plain words -> no secret shape.
     benign = _b64(
         "the release notes describe the new interpreter and typing changes "
         "shipped in this quarter for the runtime and standard library"

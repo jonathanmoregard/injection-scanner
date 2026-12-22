@@ -1,9 +1,7 @@
 """`diagnose.describe` names the layer, provider/model and condition that failed.
 
-Motivating incident (2026-10-24): the honeypot hit a retired OpenAI model and
-returned 404, but the smoke hint read "Likely L2/L3 degraded — check
-LAKERA_API_KEY ..." and everyone went looking at Lakera. Each case below is a
-reason shape the scanner really produces; the last group pins the no-leak rule.
+Each case is a reason shape the scanner really produces; the last group pins
+the no-leak rule.
 """
 from __future__ import annotations
 
@@ -15,7 +13,7 @@ from injection_scanner.diagnose import describe
 @pytest.mark.parametrize(
     "reason, expected",
     [
-        # L3 honeypot — the 2026-10-24 outage, as the Verdict reason wraps it.
+        # L3 honeypot, as the Verdict reason wraps it.
         (
             "honeypot:honeypot_unavailable:simulated_env_dump_in_history:"
             "unavailable:openai-api-error:NotFoundError:404+skipped=2/6",
@@ -229,9 +227,8 @@ def _status_response(status: int):
 
 @pytest.mark.parametrize("status, exc_name", [(404, "NotFoundError"), (429, "RateLimitError")])
 def test_real_judge_reason_keeps_type_and_status(monkeypatch, status, exc_name) -> None:
-    """The reason comes from the real judge panel, not a hand-typed string, so
-    a drift between what judge.py emits and what describe() parses fails here.
-    Every judge raises the real SDK status error for `status`."""
+    """The reason comes from the real judge panel, not a hand-typed string, so a
+    drift between what judge.py emits and what describe() parses fails here."""
     import anthropic
     import openai
 

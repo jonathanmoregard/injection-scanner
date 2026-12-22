@@ -1,12 +1,8 @@
-"""The vendor-agnostic hardened transport (injection_scanner.vendor_http).
+"""vendor_http's per-vendor separation: a second vendor can neither read the
+first one's settings nor be stopped by its 429s.
 
-The transport itself (no redirects, no ambient proxy, capped read, strict 200,
-duplicate-key JSON rejection) is exercised end to end through the Lakera
-adapter in tests/test_lakera.py. This file pins what is new about sharing it:
-every reason, input and breaker belongs to ONE vendor, so a second vendor can
-neither read the first one's settings nor be stopped by its 429s.
-
-Hermetic: `vendor_http._post` is replaced in-process; nothing opens a socket.
+The transport itself is tested in tests/test_lakera.py. `vendor_http._post` is
+replaced in process.
 """
 from __future__ import annotations
 

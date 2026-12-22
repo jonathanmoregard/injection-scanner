@@ -1,23 +1,8 @@
-"""The cross-process Lakera limiter (injection_scanner.throttle).
+"""The cross-process limiter.
 
-Deterministic and key-free: the limiter takes its clock and its sleep as
-constructor keywords, so every test drives simulated time by hand and no test
-sleeps, waits on a real lock, or touches the network. The one exception is the
-cross-process test at the bottom, which really does fork three interpreters —
-that is the property it exists to prove, and it uses a real (tiny) flock wait.
-
-What is pinned here:
-
-  * the token bucket's arithmetic, including fractional refill and the cap at
-    `burst`, so the aggregate bound (`burst + elapsed / min_interval_s` calls
-    per window, independent of process count) is a measured fact;
-  * the circuit breaker's response to a `Retry-After` header that is a number,
-    an HTTP-date, absent, or hostile — and the fact that the header TEXT never
-    reaches the state file;
-  * that every unusable-limiter path returns `ERROR` (fail-closed) rather than
-    raising or waving the call through;
-  * that a corrupt, truncated or foreign-schema state file is a RESET, not an
-    error — a torn file after a crash must not brick every scanner on the box.
+The limiter takes its clock and sleep as constructor keywords, so tests drive
+simulated time and never sleep or touch the network. The cross-process test
+forks interpreters and uses a real (tiny) flock wait.
 """
 from __future__ import annotations
 
@@ -45,9 +30,8 @@ from injection_scanner.throttle import (
 class _Fake:
     """Simulated wall clock. `sleep` advances it and records the request.
 
-    The limiter takes `clock` and `sleep` as constructor keywords precisely so
-    a test can be exact about both the DECISION and the WAITING: asserting on
-    `sleeps` is how "it waited for a token" is distinguished from "it spun".
+    Asserting on `sleeps` is how "it waited for a token" is told apart from
+    "it spun".
     """
 
     now: float = 1_700_000_000.0
@@ -84,8 +68,6 @@ def _open_for(lim: CrossProcessLimiter, fake: _Fake) -> float:
     return _state(lim)["open_until"] - fake.now
 
 
-# ---------- configuration: every limit is an INPUT ----------
-
 def test_from_env_uses_the_documented_defaults(monkeypatch, tmp_path):
     for name in (
         "INJECTION_SCANNER_LAKERA_MIN_INTERVAL_S",
@@ -98,11 +80,7 @@ def test_from_env_uses_the_documented_defaults(monkeypatch, tmp_path):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("INJECTION_SCANNER_CACHE_DIR", str(tmp_path))
 
-    # The numbers Lakera's own published limit implies, not a guess. Community
-    # plan: 10,000 requests/month = 13.9/hour = one every 4.3 minutes. 300 s
-    # sustained is 12/hour, just under it; burst 10 lets a multi-pane session
-    # restore through; the breaker waits MINUTES because recovery from the
-    # 2026-09-05 throttle took tens of them. See the constants in throttle.py.
+    # The derivation of these defaults is at the constants in throttle.py.
     assert LimiterConfig.from_env("lakera") == LimiterConfig(
         min_interval_s=300.0,
         burst=10,
@@ -162,11 +140,9 @@ def test_each_vendor_reads_its_own_prefix_and_keeps_its_own_state(
 ):
     """One class, one budget per vendor.
 
-    The panel calls every vendor for every report, so a shared bucket would
-    let one vendor's spend refuse the other, and a shared breaker would let
-    one vendor's 429 stop calls to a vendor that is answering. Each vendor
-    therefore reads `INJECTION_SCANNER_<VENDOR>_*` and owns
-    `<vendor>-throttle.json`.
+    The panel calls every vendor for every report, so a shared bucket would let one
+    vendor's spend refuse the other, and a shared breaker would let one vendor's 429
+    stop calls to a vendor that is answering.
     """
     monkeypatch.setenv("INJECTION_SCANNER_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("INJECTION_SCANNER_LAKERA_BURST", "7")
@@ -201,41 +177,25 @@ def test_the_cache_dir_env_var_selects_the_state_directory(monkeypatch, tmp_path
 
 
 def test_a_tilde_in_the_cache_dir_is_expanded(monkeypatch):
-    """`~` is shell syntax, not path syntax.
-
-    An operator exporting the documented default by hand writes
-    `~/.cache/injection-scanner`, and a bare `Path()` would make a literal
-    directory NAMED `~` under the cwd — a private budget nobody shares and
-    nobody finds.
-    """
+    """`~` is shell syntax, not path syntax: a bare `Path()` would make a literal
+    directory named `~` under the cwd, a private budget nobody shares."""
     monkeypatch.setenv("INJECTION_SCANNER_CACHE_DIR", "~/.cache/injection-scanner")
     assert throttle.cache_dir() == Path.home() / ".cache" / "injection-scanner"
 
 
 @pytest.mark.parametrize("raw", ["state", "./state", "../state", "~nosuchuser/x"])
 def test_a_non_absolute_cache_dir_falls_back_to_the_default(monkeypatch, raw):
-    """A relative directory splits the fleet into one budget per cwd.
-
-    That is the failure this whole module exists to prevent, and it would
-    happen SILENTLY: every process would find its own full bucket and pace
-    itself perfectly against nobody. A path that cannot name the same
-    directory from every process is a misconfiguration, and degrades to the
-    default exactly as an out-of-range number degrades to its clamp.
-    """
+    """A relative directory splits the fleet into one budget per cwd, so it
+    degrades to the default."""
     monkeypatch.setenv("INJECTION_SCANNER_CACHE_DIR", raw)
     assert throttle.cache_dir() == Path.home() / ".cache" / "injection-scanner"
 
 
 def test_a_host_with_no_home_directory_still_gets_a_state_directory(monkeypatch):
-    """`cache_dir()` is TOTAL, and `Path.home()` is the part that isn't.
-
-    `Path.home()` raises RuntimeError when `HOME` is unset AND the uid has no
-    passwd entry — the ordinary state of a scratch container or anything
-    started with `docker run --user 1234`. `cache_dir()` is reached from
-    `from_env()`, which `lakera.check` calls outside `acquire`'s own guard, so
-    a raise here would abort the scan rather than fail it closed. The fallback
-    is absolute (a relative one would give every process its own private
-    budget) and per-uid (a shared `/tmp` path would be another user's file).
+    """`Path.home()` raises when `HOME` is unset and the uid has no passwd entry (a
+    scratch container, `docker run --user 1234`); `cache_dir()` must not. The
+    fallback is absolute (a relative one gives each process a private budget) and
+    per uid (a shared `/tmp` path would be another user's file).
     """
     monkeypatch.delenv(throttle.ENV_CACHE_DIR, raising=False)
     monkeypatch.delenv("HOME", raising=False)
@@ -268,8 +228,6 @@ def test_an_unresolvable_tilde_with_no_home_falls_back_rather_than_raising(monke
     got = throttle.cache_dir()
     assert got == Path(tempfile.gettempdir()) / f"injection-scanner-{os.getuid()}"
 
-
-# ---------- the token bucket ----------
 
 def test_a_fresh_bucket_allows_the_first_call(tmp_path):
     fake = _Fake()
@@ -338,16 +296,11 @@ def test_zero_min_interval_disables_the_bucket_but_not_the_breaker(tmp_path):
 
 
 def test_a_backwards_clock_neither_mints_tokens_nor_confiscates_them(tmp_path):
-    """An NTP step or a VM resume must leave the budget exactly as it was.
+    """A clock step backwards (NTP, VM resume) leaves the budget as it was.
 
-    `burst >= 2` is what makes this discriminating, and the reason this test
-    is written the way it is. With `burst=1` the balance is empty whenever
-    the clock moves, so dropping the `max(0.0, ...)` around `elapsed` in
-    `_attempt` produced a limiter that re-crossed one token at the very same
-    instant as the correct one, and the test passed either way. With a
-    PARTLY FULL bucket the two diverge on the first call after the step: a
-    negative elapsed subtracts a debt from a balance that was about to be
-    spent, and tokens the fleet has already paid for silently vanish.
+    `burst >= 2` makes this discriminating. With an empty bucket a limiter without
+    the `max(0.0, ...)` clamp on `elapsed` behaves identically; with a partly full
+    one, a negative elapsed subtracts a debt and already-paid tokens vanish.
     """
     fake = _Fake()
     lim = _limiter(tmp_path, fake, min_interval_s=10.0, burst=3)
@@ -366,8 +319,6 @@ def test_a_backwards_clock_neither_mints_tokens_nor_confiscates_them(tmp_path):
     assert lim.acquire() is Decision.ALLOWED
     assert lim.acquire() is Decision.THROTTLED, "one interval buys one token"
 
-
-# ---------- the circuit breaker ----------
 
 def test_a_numeric_retry_after_is_honoured_and_spends_no_token(tmp_path):
     fake = _Fake()
@@ -510,20 +461,11 @@ def test_record_success_closes_the_breaker_and_resets_the_backoff(tmp_path):
 
 
 def test_a_success_issued_before_the_trip_does_not_close_the_breaker(tmp_path):
-    """The straggler, and the reason `record_success` takes a timestamp.
-
-    At the default burst the OPENING calls of an outage are in flight together
-    across the fleet: ten tokens are available, so ten processes call, and
-    their answers come back interleaved. If one of those calls happens to
-    succeed — issued BEFORE Lakera started refusing, answered after — an
-    unconditional reset would let that single straggler cancel a breaker that
-    the other nine just opened, and the fleet would walk straight back into
-    the throttle it had correctly detected.
-
-    So a success only clears what it can vouch for: the state it reports on
-    must be no older than the trip. `started_at` is the wall-clock moment the
-    call was ISSUED, which is why `lakera.check` reads it immediately after
-    `acquire` returns rather than when the response lands.
+    """The straggler: at the default burst the opening calls of an outage are in
+    flight together, and one issued before the trip but answered after must not
+    cancel the breaker its peers just opened. A success clears only a trip no
+    newer than its issue time, which `vendor_http.paced_post` reads right after
+    `acquire` returns.
     """
     fake = _Fake()
     lim = _limiter(
@@ -549,8 +491,8 @@ def test_a_success_issued_before_the_trip_does_not_close_the_breaker(tmp_path):
 
 
 def test_a_success_issued_after_the_trip_closes_the_breaker(tmp_path):
-    """The half-open probe, which is the whole point of reopening: a call
-    issued after the trip DOES report on the current state, so it clears."""
+    """The half-open probe: a call issued after the trip reports on the current
+    state, so it clears."""
     fake = _Fake()
     lim = _limiter(
         tmp_path, fake, min_interval_s=0.0, burst=10,
@@ -583,19 +525,12 @@ def test_a_success_on_a_never_tripped_limiter_is_a_harmless_no_op(tmp_path):
 
 
 def test_the_breaker_half_opens_with_one_probe_not_a_herd(tmp_path):
-    """At the DEFAULT burst, exactly one call goes out when the breaker closes.
+    """At the default burst, exactly one call goes out when the breaker closes.
 
-    A bucket that refills through the outage is what turns a recovery into a
-    stampede: ten tokens are sitting ready the instant `open_until` passes,
-    and the fleet answers a server that has only just stopped refusing with
-    ten simultaneous calls — the herd that re-trips the breaker and earns the
-    next, longer backoff. Two rules prevent it: a throttle caps the bucket at
-    a single token, and time spent shut does not refill it.
-
-    Written at `burst=10` on purpose. The earlier version of this test used
-    `burst=1`, where the bucket cannot hold a herd in the first place, so it
-    demonstrated half-open behaviour that said nothing about the
-    configuration anybody actually runs.
+    A bucket that refilled through the outage would send ten calls the instant
+    `open_until` passes, re-tripping the breaker into a longer backoff. So a
+    throttle caps the bucket at one token, and time spent shut does not refill it.
+    Written at `burst=10` because at `burst=1` the bucket cannot hold a herd.
     """
     fake = _Fake()
     lim = _limiter(
@@ -648,18 +583,9 @@ def test_normal_refill_resumes_once_a_success_closes_the_breaker(tmp_path):
 
 
 def test_a_breaker_parked_beyond_the_cap_reopens_on_its_own(tmp_path):
-    """`backoff_max_s` has to bound the delays this module OBEYS, not only the
-    ones it writes.
-
-    `open_until` is an absolute wall-clock instant, written by whichever
-    process saw the 429 and read later by processes that did not exist then.
-    A clock that steps BACKWARDS — an NTP correction, a VM resume, a laptop
-    waking in another timezone-confused state — leaves that instant sitting
-    arbitrarily far in the future, and nothing recovers from it: no call is
-    ever made, so no 200 ever arrives, so `record_success` can never fire to
-    clear it. The fleet would stay shut until someone deleted the file by
-    hand. Clamping on the way IN is what makes the cap self-healing, and it
-    is a no-op for every value this module legitimately writes.
+    """`backoff_max_s` is applied on read too: after a backwards clock step
+    `open_until` can sit far in the future, and with no call made no 200 arrives to
+    clear it.
     """
     fake = _Fake()
     lim = _limiter(
@@ -691,12 +617,9 @@ def test_a_breaker_parked_beyond_the_cap_reopens_on_its_own(tmp_path):
 def test_a_shorter_retry_after_never_shrinks_an_already_open_breaker(tmp_path):
     """`open_until = max(open_until, now + delay)`, never plain assignment.
 
-    Concurrent callers land out of order: several processes can be in flight
-    when Lakera starts refusing, and the one that arrives second may carry a
-    much shorter `Retry-After` than the one that arrived first. Assignment
-    would let that straggler REOPEN the fleet ten minutes early and walk it
-    straight back into the throttle — the breaker may only ever be extended
-    by a throttle, and only `record_success` shortens it.
+    Concurrent callers land out of order, and a later one may carry a much shorter
+    `Retry-After`. Assignment would let it reopen the fleet early; only
+    `record_success` may shorten the breaker.
     """
     fake = _Fake()
     lim = _limiter(
@@ -713,8 +636,6 @@ def test_a_shorter_retry_after_never_shrinks_an_already_open_breaker(tmp_path):
         "still shut at now+100: the 600 s decision stands"
     )
 
-
-# ---------- durability and failure modes ----------
 
 @pytest.mark.parametrize(
     "blob",
@@ -747,28 +668,15 @@ def test_a_shorter_retry_after_never_shrinks_an_already_open_breaker(tmp_path):
     ],
 )
 def test_an_unusable_state_file_is_a_reset_not_an_error(tmp_path, blob):
-    """A torn file after a crash must not brick every scanner on the box.
+    """A torn file after a crash must not brick every scanner. Each case asserts
+    the whole reset state, since the `Decision` alone hides most fields.
 
-    Every case asserts the WHOLE reset state, not merely that the call went
-    through, because each field is discarded for its own reason and a test
-    that only watches the `Decision` misses most of them.
-
-    `json.loads` accepts bare `NaN` and `Infinity`, and the two hide from
-    arithmetic in opposite directions: `now < NaN` is False, so a NaN breaker
-    reads as permanently CLOSED, while `Infinity` reads as one that never
-    reopens. Neither is caught by any `min()`/`max()` downstream — only by the
-    explicit `math.isfinite` check in `_load` — so the non-finite value is
-    placed in `open_until`, where no later clamp can launder it. Putting it in
-    `tokens` instead is not a real test of that check: `min(burst, NaN)`
-    happens to return `burst`, and the refill rescues the file by accident.
-
-    The foreign-schema case carries an `open_until` far in the future AND
-    `failures: 7` on purpose: a breaker this limiter cannot read must be able
-    neither to park it nor to hand it a backoff it never earned. The
-    missing-field case is the same file WITHOUT `tripped_at`: every field is
-    required, so a file that predates one is a reset rather than a state with
-    a guessed default — a `tripped_at` defaulted to 0 would mark a genuinely
-    open breaker as never tripped and let the next stale success clear it.
+    `json.loads` accepts `NaN` and `Infinity`, which only `_load`'s `isfinite`
+    check catches, so they go in `open_until`: in `tokens`, `min(burst, NaN)`
+    returns `burst` and would rescue the file by accident. The foreign-schema case
+    carries a far-future `open_until` and `failures: 7`, which must neither park
+    the limiter nor carry over. A missing `tripped_at` is a reset, not 0, which
+    would let a stale success clear an open breaker.
     """
     fake = _Fake()
     lim = _limiter(tmp_path, fake, min_interval_s=10.0, burst=3)
@@ -804,8 +712,8 @@ def test_a_state_file_read_error_refuses_instead_of_resetting(
 
 
 def test_an_unusable_state_directory_is_an_error_and_never_raises(tmp_path):
-    """A regular file where the state directory should be. Root-proof: this
-    fails for every uid, unlike a chmod-based fixture."""
+    """A regular file where the state directory should be. Unlike a chmod-based
+    fixture, this fails for every uid, root included."""
     blocked = tmp_path / "blocked"
     blocked.write_text("not a directory", encoding="utf-8")
     fake = _Fake()
@@ -820,26 +728,17 @@ def test_an_unusable_state_directory_is_an_error_and_never_raises(tmp_path):
     )
     assert lim.acquire() is Decision.ERROR
     assert lim.acquire(max_wait_s=60.0) is Decision.ERROR
-    # The recorders swallow their own errors — a broken limiter must not
-    # become an exception in the middle of a fail-closed result.
+    # The recorders swallow their own errors, or a broken limiter would raise in
+    # the middle of a fail-closed result.
     lim.record_throttled("30")
     lim.record_success(fake.now)
 
 
 def test_a_symlinked_state_directory_is_an_error_and_writes_nothing(tmp_path):
-    """The state directory must be a REAL directory that this uid owns.
-
-    `mkdir(exist_ok=True)` accepts whatever is already there, and the
-    fallback directory lives under a world-writable temp dir, so "already
-    there" can be somebody else's: a symlink pointing the limiter's writes
-    into a directory of their choosing, or a pre-made 0777 directory they can
-    also write. Either one turns the fleet's shared budget into an object
-    another user controls — they could hold the breaker open (a denial of the
-    scanner) or keep it closed (the storm this module prevents).
-
-    `lstat` is the check, so the symlink is seen rather than followed. The
-    refusal is an ordinary limiter failure: `ERROR`, which `lakera.check`
-    renders as the fail-closed `limiter-error`.
+    """The state directory must be a real directory that this uid owns:
+    `mkdir(exist_ok=True)` accepts whatever is there, and the fallback lives under
+    a world-writable temp dir. `lstat` sees the symlink rather than following it,
+    and the refusal is `ERROR`, the fail-closed `limiter-error`.
     """
     real = tmp_path / "real-state"
     real.mkdir(mode=0o700)
@@ -901,13 +800,11 @@ def test_a_zero_lock_wait_budget_is_an_error_when_the_lock_is_held(tmp_path):
 
 
 def test_the_state_file_is_written_atomically(tmp_path, monkeypatch):
-    """`.tmp` + `os.replace`, so no reader ever sees a half-written bucket.
+    """`.tmp` + `os.replace`, so no reader sees a half-written bucket.
 
-    Asserting only "no leftover `.tmp`" is not a test of atomicity: a plain
-    `state_path.write_text(...)` satisfies it perfectly, and that is exactly
-    the implementation this test exists to rule out. So the replace itself is
-    observed — that it happened at all, that its source is the `.tmp` sibling
-    and its destination the state file.
+    "No leftover `.tmp`" alone would pass a plain `write_text`, so the replace
+    itself is observed: its source is the `.tmp` sibling and its target the state
+    file.
     """
     fake = _Fake()
     lim = _limiter(tmp_path, fake, min_interval_s=10.0, burst=2)
@@ -932,12 +829,10 @@ def test_the_state_file_is_written_atomically(tmp_path, monkeypatch):
 
 
 def test_a_failed_write_leaves_the_previous_state_intact(tmp_path, monkeypatch):
-    """The whole point of the temp file: a write that dies costs the UPDATE,
-    never the state that was already on disk.
+    """A write that dies costs the update, never the state already on disk.
 
-    Writing in place would truncate the file first and leave a reader — or
-    the next process to start — with an empty bucket and a closed breaker,
-    which is precisely the fleet-wide amnesia the limiter exists to prevent.
+    Writing in place truncates first, so the next reader gets a fresh state: a
+    full bucket and a closed breaker.
     """
     fake = _Fake()
     lim = _limiter(tmp_path, fake, min_interval_s=10.0, burst=2)
@@ -959,11 +854,8 @@ def test_a_failed_write_leaves_the_previous_state_intact(tmp_path, monkeypatch):
     )
 
 
-# ---------- the property the whole module exists for ----------
-
-# Run in each child. `from_env()` is used deliberately: this exercises the
-# exact construction path production uses, so the test also proves the env
-# plumbing, not just the algorithm.
+# Run in each child, through `from_env()`, the construction path production
+# uses.
 _CHILD = """
 import sys
 from injection_scanner.throttle import CrossProcessLimiter, Decision
@@ -975,12 +867,9 @@ sys.stdout.write(str(allowed))
 
 
 def test_the_budget_is_shared_across_processes(tmp_path):
-    """Three interpreters, sixty attempts, one bucket of two.
-
-    This is the guarantee the design rests on: the bound is
-    `burst + elapsed / min_interval_s`, and the number of processes does not
-    appear in it. A limiter that only saw one process would let each child
-    through twice and hand Lakera six calls.
+    """Three interpreters, sixty attempts, one bucket of two: the bound
+    `burst + elapsed / min_interval_s` does not depend on the number of processes,
+    and a per-process limiter would let six calls through.
     """
     env = dict(os.environ)
     env["INJECTION_SCANNER_CACHE_DIR"] = str(tmp_path / "shared")
@@ -1009,10 +898,8 @@ def test_the_budget_is_shared_across_processes(tmp_path):
             assert p.returncode == 0, f"child failed: {err}"
             results.append(int(out.strip()))
     finally:
-        # A child wedged on the flock (or on a loaded runner) must not be left
-        # behind holding the lock: every later test in this file would then
-        # time out too, and the failure would be reported against whichever
-        # one ran next rather than against this one.
+        # A child wedged on the flock must not keep holding the lock, or every later
+        # test in this file times out and the failure is blamed on the next one.
         for p in procs:
             if p.poll() is None:
                 p.kill()
@@ -1021,35 +908,9 @@ def test_the_budget_is_shared_across_processes(tmp_path):
     assert sum(results) == 2, f"per-child allowances: {results}"
 
 
-# ---------------------------------------------------------------------------
-# `file_lock`'s wait budget is sanitised too (added 2026-09-06).
-#
-# `acquire` coerces and range-checks its own budget before using it —
-# non-numeric, non-finite or negative all become 0.0 — precisely because a
-# budget that survives into the arithmetic decides whether the loop can ever
-# end. `file_lock` did the same arithmetic (`deadline = clock() + wait_s`) on
-# an unsanitised value.
-#
-# NaN is the one that bites: `deadline` becomes NaN, `clock() >= deadline` is
-# False for every clock reading there will ever be, and a contended lock spins
-# at 20 polls a second forever. That is a HANG in a module whose whole contract
-# is that a wedged peer degrades to a bounded `TimeoutError` — and it hangs the
-# scan rather than failing it closed. `+inf` is the same shape by another route.
-#
-# `file_lock` is public and shared with the budget ledger, so the
-# guard belongs at the boundary rather than in each caller. Both callers today
-# pass an `env_float`-clamped value, which is why this was reachable only by a
-# new call site — the kind of footgun worth closing before it is stepped on.
-# ---------------------------------------------------------------------------
-
-
 class _CappedFake(_Fake):
-    """A `_Fake` whose `sleep` refuses to be called more than `cap` times.
-
-    An unbounded poll loop is a HANG, and a hanging test reports as a suite
-    timeout against whatever ran next. This turns it into an ordinary failure
-    at the point of the defect.
-    """
+    """A `_Fake` whose `sleep` refuses to be called more than `cap` times, so an
+    unbounded poll loop fails here instead of as a suite timeout elsewhere."""
 
     cap: int = 50
 
@@ -1076,12 +937,9 @@ class _CappedFake(_Fake):
 def test_an_unusable_lock_wait_budget_makes_one_attempt_and_gives_up(
     tmp_path, wait_s
 ):
-    """Same coercion `acquire` applies to its budget, pointing the same way:
-    an unusable value is 0.0 — one non-blocking attempt, then `TimeoutError`.
-
-    "Unusable" is exactly `acquire`'s set, which is why a NUMERIC string is
-    absent from it: `float("2")` is 2.0 and a legitimate budget, in both
-    places, deliberately.
+    """Same coercion as `acquire`: an unusable value is 0.0, one non-blocking
+    attempt, then `TimeoutError`. A numeric string is a legitimate budget in both
+    places (`float("2")` is 2.0), so it is not in the set.
     """
     lock_path = tmp_path / "cache" / "x.lock"
     lock_path.parent.mkdir(parents=True, mode=0o700)
@@ -1135,23 +993,6 @@ def test_an_uncontended_lock_is_taken_whatever_the_budget_says(tmp_path):
     assert fake.sleeps == []
 
 
-# ---------------------------------------------------------------------------
-# `Decision` refuses to be a boolean (added 2026-09-06).
-#
-# Every member of an ordinary Enum is truthy, so `if limiter.acquire():` reads
-# as "was it allowed?" and means "did it return a member?" — which THROTTLED
-# and ERROR both do. A new call site written that way waves through exactly the
-# two outcomes the limiter exists to stop, silently, in the fail-OPEN
-# direction: the storm this module was built to prevent, re-enabled by a line
-# that looks correct.
-#
-# `lakera.check` compares members explicitly and always did. This is about the
-# NEXT caller: the guard makes the wrong spelling raise at the call site rather
-# than pace nothing in production. A footgun removed structurally, not by
-# convention — the same reasoning as the closed reason vocabulary.
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("member", list(Decision))
 def test_a_decision_cannot_be_used_as_a_boolean(member):
     with pytest.raises(TypeError):
@@ -1159,8 +1000,8 @@ def test_a_decision_cannot_be_used_as_a_boolean(member):
 
 
 def test_the_footgun_spelling_raises_instead_of_failing_open(tmp_path):
-    """The shape this exists to catch: `if acquire():` on a REFUSAL. Truthy,
-    it would have read as permission to call Lakera."""
+    """`if acquire():` on a refusal. Truthy, it would read as permission to call
+    the vendor."""
     fake = _Fake()
     lim = _limiter(tmp_path, fake, min_interval_s=3600.0, burst=1)
     assert lim.acquire() is Decision.ALLOWED
@@ -1180,33 +1021,12 @@ def test_explicit_comparison_is_unaffected():
     assert len([d for d in Decision if d is not Decision.ALLOWED]) == 3
 
 
-# ---------- the fixed-name files are opened WITHOUT following a link --------
-#
-# Two halves of one hazard, and neither is enough on its own.
-#
-# `os.open` of a FIXED name (`<name>-throttle.lock`, `<name>-throttle.json.tmp`)
-# followed a symlink planted at that name. The tmp open carries `O_TRUNC`, so
-# whatever the link pointed at was truncated to zero and then filled with the
-# limiter's JSON — an arbitrary-file clobber restricted only to what this uid
-# can write, i.e. the user's own dotfiles, keys and mounted secrets.
-#
-# And planting the link had to be POSSIBLE, which is the second half:
-# `_require_own_directory` trusted a directory this uid owns "whatever its
-# mode", so a 0777 state directory — the fallback under a world-writable temp
-# dir, or one an earlier umask left wide — let any local user drop the link in.
-# Ownership alone is not a boundary when the mode invites everyone in.
-#
-# Sticky (`/tmp`-style, 0o1777) is the documented exception: a sticky directory
-# is the ancestor the tempdir fallback lives UNDER, and only the owner can
-# unlink or rename another's entry there. The per-uid state directory this
-# module creates is 0o700 and unaffected either way.
-
 _CANARY = "canary bytes that must survive\n"
 
 
 def test_a_symlinked_lock_file_is_an_error(tmp_path):
-    """The lock is `os.open`ed by a fixed name inside the state directory. A
-    link there put the fleet's flock on someone else's inode."""
+    """The lock is opened by a fixed name; a link there would put the fleet's
+    flock on someone else's inode."""
     fake = _Fake()
     lim = _limiter(tmp_path, fake, min_interval_s=0.0)
     canary = tmp_path / "canary.txt"
@@ -1239,8 +1059,8 @@ def test_a_symlinked_tmp_file_is_an_error_and_truncates_nothing(tmp_path):
 
 @pytest.mark.parametrize("mode", [0o777, 0o770, 0o707])
 def test_a_group_or_world_writable_state_directory_is_an_error(tmp_path, mode):
-    """Ownership was the whole check, so a widened mode passed — and a mode
-    anyone can write is exactly how the links above get planted."""
+    """Ownership alone is not enough: a mode anyone can write lets another user
+    plant those links."""
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     fake = _Fake()

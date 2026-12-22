@@ -1,8 +1,3 @@
-"""Tests for attacker-adjacent file I/O (injection_scanner.safeio).
-
-Deterministic — no network, no API keys. Exercises the symlink-swap /
-TOCTOU guards and the rejection-audit row shape.
-"""
 from __future__ import annotations
 
 import errno
@@ -20,8 +15,6 @@ from injection_scanner.safeio import (
     write_rejection_audit,
 )
 
-
-# ----- open_parent_dir -----
 
 # O_NOFOLLOW alone yields ELOOP for a symlink; combined with O_DIRECTORY
 # some Linux kernels report ENOTDIR instead. Either way the open is
@@ -46,8 +39,6 @@ def test_regular_parent_opens_and_pins(tmp_path):
     finally:
         os.close(fd)
 
-
-# ----- atomic_write_excl -----
 
 def test_atomic_write_excl_writes_new_file(tmp_path):
     target = tmp_path / "out.txt"
@@ -74,8 +65,6 @@ def test_atomic_write_excl_symlinked_parent_refused(tmp_path):
     assert ei.value.errno in _SYMLINK_REFUSED
 
 
-# ----- append_jsonl_via_dirfd -----
-
 def test_append_creates_0o600(tmp_path):
     target = tmp_path / "log.jsonl"
     append_jsonl_via_dirfd(target, '{"a": 1}\n')
@@ -84,8 +73,6 @@ def test_append_creates_0o600(tmp_path):
     lines = target.read_text(encoding="utf-8").splitlines()
     assert lines == ['{"a": 1}', '{"a": 2}']
 
-
-# ----- write_rejection_audit -----
 
 def _verdict(sanitized_text: str) -> Verdict:
     return Verdict(
@@ -111,15 +98,14 @@ def test_write_rejection_audit_row_shape(tmp_path):
     )
     lines = audit_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
-    row = json.loads(lines[0])  # valid JSON
+    row = json.loads(lines[0])
     assert row["report_id"] == "report-123"
     assert len(row["prompt"]) == 300
     assert "ts" in row
-    # The row's whole job is to carry the rejected bytes for the operator:
-    # the content canary MUST be present.
+    # The row exists to carry the rejected bytes to the operator.
     assert content_canary in row["report_text"]
-    # Regression pin: Verdict.to_audit() must not carry the sanitized
-    # text — neither as the field itself nor via sanitize_stats["text"].
+    # Verdict.to_audit() must not carry the sanitized text, neither as the field
+    # itself nor via sanitize_stats["text"].
     assert "sanitized_text" not in row["verdict"]
     assert sanitized_canary not in json.dumps(row["verdict"])
     assert row["verdict"]["reason"] == "secret_shape:test_shape"
@@ -128,8 +114,7 @@ def test_write_rejection_audit_row_shape(tmp_path):
 
 
 def test_write_rejection_audit_oserror_is_swallowed(tmp_path, capsys):
-    # Missing parent directory -> OSError inside append; the function
-    # must swallow it, print a generic stderr line, and never echo content.
+    # A missing parent directory makes the append raise OSError.
     audit_path = tmp_path / "missing-dir" / "audit.jsonl"
     body_marker = "REJECTED-BODY-MARKER-xyz"
     write_rejection_audit(audit_path, "report-456", "p", _verdict("s"), body_marker)

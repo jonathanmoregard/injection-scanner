@@ -1,18 +1,5 @@
-"""The L2 vendor panel (injection_scanner.l2).
-
-Hermetic: every test hands `l2.run` its own adapter stand-ins through the
-`checks` parameter, so no vendor module, key or socket is involved.
-
-Pinned here:
-  * the decision table — every combination of pass / flag / quota / hard
-    outage for two vendors, at floor 1 and floor 2;
-  * the floor input (default 2, clamped to [1, number of vendors]);
-  * Invariant 3: an exception inside an adapter is a fail-closed outage of
-    that vendor, never an escape;
-  * concurrency: vendors run at the same time (wall time = max, not sum);
-  * closed vocabulary: an adapter result outside its own namespace cannot
-    carry its reason through.
-"""
+"""The L2 vendor panel. Every test passes its own adapter stand-ins through
+`checks`, so no vendor module, key or socket is involved."""
 from __future__ import annotations
 
 import threading
@@ -184,8 +171,7 @@ def test_the_production_registry_order_is_fixed():
 
 
 def test_an_exception_inside_an_adapter_is_that_vendors_outage():
-    """Invariant 3: a raise reduces to reject, never escapes the scan. Only
-    the exception TYPE name crosses; its message is dropped."""
+    """Only the exception type name crosses; its message is dropped."""
 
     def _boom(_t, **_kw):
         raise RuntimeError("SECRET_MESSAGE_MARKER")

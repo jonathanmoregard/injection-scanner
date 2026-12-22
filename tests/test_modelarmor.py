@@ -1,15 +1,9 @@
-"""The Google Cloud Model Armor L2 adapter (injection_scanner.modelarmor).
+"""The Model Armor L2 adapter.
 
-FULLY HERMETIC. `vendor_http._post` (or its `_OPENER` seam, where the redirect
-policy itself is under test) is replaced by an in-process double playing both
-Google endpoints: the OAuth token exchange and `sanitizeUserPrompt`. The token
-double VERIFIES the RS256 assertion against a throwaway key generated here, so
-the JWT construction is tested for real, not mocked.
-
-The contract: fail CLOSED at every step with a reason from a fixed
-vocabulary, never a pass for anything short of a successful prompt-injection
-filter run that found no match, and never any fragment of the text, the
-credential, the token or a response in a reason.
+`vendor_http._post` (or `_OPENER`, where the redirect policy is under test) is
+replaced by an in-process double of both Google endpoints. The token double
+verifies the RS256 assertion against a throwaway key, so the JWT is tested for
+real.
 """
 from __future__ import annotations
 
@@ -215,9 +209,6 @@ def _unavailable(condition: str) -> VendorResult:
     return VendorResult(ok=False, reason=f"model_armor_unavailable:{condition}")
 
 
-# ----- verdicts -----
-
-
 def test_no_match_is_a_pass(google):
     assert modelarmor.check("benign text") == VendorResult(ok=True, reason="pass")
     assert google.urls() == [TOKEN_URI, SANITIZE_URL]
@@ -310,9 +301,6 @@ def test_any_other_shape_is_a_bad_response(google, data):
 def test_sanitization_metadata_text_never_reaches_a_reason(google):
     google.sanitize = _verdict(execution="EXECUTION_SKIPPED")
     assert MARKER not in modelarmor.check("text").reason
-
-
-# ----- transport -----
 
 
 def test_a_429_opens_the_quota_breaker_and_is_quota_class(google, monkeypatch):
@@ -445,9 +433,6 @@ def test_duplicate_json_keys_in_the_verdict_are_a_bad_response(
     monkeypatch.setattr(vendor_http, "_OPENER", opener)
 
     assert modelarmor.check("text") == _unavailable("bad-response")
-
-
-# ----- the OAuth token exchange -----
 
 
 @pytest.mark.parametrize("code", [400, 401, 403, 500, 503])
@@ -653,9 +638,6 @@ def test_neither_token_nor_credential_appears_in_any_reason(google, rsa_key):
         assert MARKER not in reason
 
 
-# ----- credential -----
-
-
 def test_no_credential_anywhere_is_no_key(monkeypatch):
     calls = []
     monkeypatch.setattr(vendor_http, "_post", lambda *a, **k: calls.append(a))
@@ -759,9 +741,6 @@ def test_a_credential_that_is_not_one_json_object_is_a_key_config_error(
     assert modelarmor.check("text") == _unavailable("key-config-error")
 
 
-# ----- endpoint -----
-
-
 @pytest.mark.parametrize(
     "name,value",
     [
@@ -839,9 +818,6 @@ def test_regional_and_multi_regional_locations_are_accepted(
 def test_the_endpoint_allowlist_admits_only_the_exact_built_destination(url):
     assert modelarmor._is_trusted_endpoint(SANITIZE_URL, PROJECT, LOCATION, TEMPLATE)
     assert not modelarmor._is_trusted_endpoint(url, PROJECT, LOCATION, TEMPLATE)
-
-
-# ----- size and monthly budget -----
 
 
 def _sent_texts(google) -> list[str]:
@@ -1023,9 +999,8 @@ def _budget_used(tmp_path) -> int:
     return json.loads(ledger.read_text(encoding="utf-8"))["used"]
 
 
-# Every outcome where Model Armor did not hand back a decoded HTTP 200. A
-# timeout may have been billed server-side; releasing it can under-count by
-# that one call, which is accepted (see modelarmor.check).
+# Every outcome where Model Armor did not return a decoded HTTP 200. A timeout
+# may still have been billed; that under-count is accepted (`modelarmor._Spend`).
 _UNBILLED = [
     URLError(MARKER),
     TimeoutError(),
@@ -1051,9 +1026,8 @@ def test_a_failed_call_releases_its_budget_reservation(google, tmp_path, failure
 
 
 def test_a_dead_endpoint_cannot_drain_the_month(google, monkeypatch):
-    """Reproduces the close-out finding: with the endpoint unreachable every
-    call used to spend its estimate, so the month ran out with zero verdicts
-    and the first live call afterwards read `throttled`."""
+    """With the endpoint unreachable no call may keep its estimate, or the month
+    runs out with zero verdicts and the next live call reads `throttled`."""
     monkeypatch.setenv("INJECTION_SCANNER_MODEL_ARMOR_MONTHLY_TOKENS", "10")
     google.sanitize = URLError(MARKER)
     for _ in range(5):
@@ -1101,9 +1075,6 @@ def test_an_unusable_budget_ledger_is_a_limiter_error(google, monkeypatch, tmp_p
     assert result == _unavailable("limiter-error")
     assert not l2._is_quota("model_armor", result.reason)
     assert SANITIZE_URL not in google.urls()
-
-
-# ----- readiness (boot) -----
 
 
 def _no_network(monkeypatch):
