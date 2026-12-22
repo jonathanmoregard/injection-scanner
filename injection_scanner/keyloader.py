@@ -1,34 +1,11 @@
-"""
-Fail-loud secret loading with a three-tier precedence: FILE > env > keyring.
+"""Secret loading with precedence FILE > env > keyring, loud on misconfiguration.
 
-The FILE tier exists to support the agenix pattern. agenix (and comparable
-secret managers such as sops-nix or Kubernetes mounted secrets) does NOT
-inject a secret's *value* into a service's environment. Instead it decrypts
-the secret to a FILE at a well-known path — e.g.
-
-    config.age.secrets.lakera-api-key.path
-      => /run/agenix/lakera-api-key
-
-— and the service reads that file at startup. The conventional wiring is to
-pass the path (not the value) into the service environment under a `*_FILE`
-variable, e.g. `LAKERA_API_KEY_FILE=/run/agenix/lakera-api-key`.
-
-Design principle (from the maintainer): **all config issues must lead to
-loud rejection, never silent degradation.** A `*_FILE` variable that is set
-but points at a missing / unreadable / empty file is a *botched mount* — the
-operator intended agenix to provide the secret and it didn't arrive. Silently
-falling through to the env var or keyring in that case would mask a real
-deployment failure. So the fail-loud contract is:
-
-    If a FILE path is CONFIGURED (the `*_FILE` env var is set) it MUST
-    resolve to a non-empty, readable file, or `load_key` raises
-    KeyConfigError. It never falls through to a lower tier.
-
-The lower tiers are ordinary best-effort lookups: a plain env var, then the
-user keyring via `secret-tool`. Keyring *absence* (secret not found) is not a
-misconfiguration and yields None. `load_key` returns None only when NO source
-is configured at all; the caller decides whether that is fatal (for the
-honeypot and the Lakera layer, it is — they reject).
+The FILE tier serves agenix-style secret managers, which decrypt a secret to a
+file and pass its path in a `*_FILE` variable
+(`LAKERA_API_KEY_FILE=/run/agenix/lakera-api-key`). A `*_FILE` that is set but
+names a missing, unreadable or empty file is a botched mount: `load_key` raises
+KeyConfigError and never falls through to a lower tier, which would hide the
+failure. A keyring miss is not a misconfiguration and yields None.
 """
 from __future__ import annotations
 
@@ -75,22 +52,13 @@ def _keyring(keyring_key: str) -> str | None:
 
 
 def load_key(*, file_env: str, env_var: str, keyring_key: str) -> str | None:
-    """Resolve a secret across three tiers with FAIL-LOUD semantics.
+    """Resolve a secret: FILE, then env, then keyring.
 
-    Precedence:
-      1. FILE (agenix pattern): if ``os.environ[file_env]`` is set, a path
-         was provided — agenix (or similar) is wired. Read that file. If it
-         is missing, unreadable, or empty/whitespace-only, raise
-         KeyConfigError naming ``file_env`` and the path. This is a botched
-         mount and MUST be loud rather than silently falling through. On
-         success, return the stripped file contents.
-      2. env: else if ``os.environ[env_var]`` is set and non-empty, return it.
-      3. keyring: else look the secret up via ``secret-tool``; return the
-         value or None. A keyring miss (or unexpected secret-tool error)
-         returns None — absence is not a misconfiguration.
-
-    Returns None only when NO source is configured. The caller decides
-    whether that is fatal.
+    If `file_env` is set, its file must be readable and non-blank, else
+    KeyConfigError naming `file_env` and the path; the stripped contents are
+    returned. Otherwise a non-empty `env_var`, otherwise `secret-tool`, where a
+    miss or an error gives None. None means no source is configured; the caller
+    decides whether that is fatal.
     """
     file_path = os.environ.get(file_env)
     if file_path is not None and file_path != "":

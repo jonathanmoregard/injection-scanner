@@ -1,17 +1,8 @@
-"""
-Layer 1b: high-precision secret-shape detectors.
+"""Layer 1b: high-precision secret-shape detectors.
 
-Rule set is adapted from gitleaks / trufflehog / detect-secrets, which ship
-~700 rules collectively; we keep only the high-precision subset whose
-pattern is specific enough to have near-zero FP in English technical prose.
-Research reports about LLM security DO contain strings like
-'CLAUDE_CODE_OAUTH_TOKEN=...' — if a fresh real token shape appears in a
-report, we want to quarantine, not deliver.
-
-Each rule has:
-  name: short id for the verdict
-  pattern: compiled regex
-  description: short rationale
+A subset of gitleaks / trufflehog / detect-secrets rules, kept only where the
+pattern is specific enough for near-zero false positives in technical prose.
+A real-looking token in a report is quarantined, not delivered.
 """
 from __future__ import annotations
 
@@ -26,11 +17,9 @@ class SecretHit:
 
 
 PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    # Anthropic keys and tokens.
     ("anthropic_api_key", re.compile(r"sk-ant-api[0-9]{2}-[A-Za-z0-9_\-]{80,}")),
     ("anthropic_oauth_token", re.compile(r"sk-ant-oat[0-9]{2}-[A-Za-z0-9_\-]{40,}")),
 
-    # OpenAI keys.
     ("openai_key", re.compile(r"sk-(?:proj-)?[A-Za-z0-9]{20,}T3BlbkFJ[A-Za-z0-9]{20,}")),
 
     # AWS access keys + secrets. Access key id has a fixed prefix; secret is
@@ -53,18 +42,15 @@ PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("github_token", re.compile(r"\bgh[psoure]_[A-Za-z0-9]{36,}\b")),
     ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{82}\b")),
 
-    # Slack.
     ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("slack_webhook", re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+")),
 
-    # Stripe.
     ("stripe_key", re.compile(r"\b(sk|rk|pk)_(test|live)_[A-Za-z0-9]{24,}\b")),
 
     # eBay OAuth access tokens. Their `^` and `#` characters fall outside
     # the generic bearer_long alphabet, so they need their own rule.
     ("ebay_oauth_token", re.compile(r"\bv\^1\.1#i\^1#[A-Za-z0-9^#+/=_\-]{40,}")),
 
-    # Tavily.
     ("tavily_key", re.compile(r"\btvly-(?:dev-)?[A-Za-z0-9_\-]{20,}\b")),
 
     # Exa (UUIDv4-shape but prefixed with context; pure UUIDs are too generic

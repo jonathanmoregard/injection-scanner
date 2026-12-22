@@ -1,23 +1,11 @@
-"""
-Layer 2 adapter: hosted Lakera Guard classifier, FAIL-CLOSED.
+"""Layer 2 adapter for the Lakera Guard classifier, failing closed.
 
-One member of the L2 panel (`injection_scanner.l2`). This module owns only
-what is Lakera's: the key, the pinned endpoint, the request payload and the
-strict response parse. Transport, pacing and transport-failure reasons are
-`injection_scanner.vendor_http`'s.
-
-Anything that prevents a clean classification — no key, a botched `*_FILE`
-mount, an untrusted endpoint, a throttled or broken limiter, any network /
-HTTP / JSON error, a malformed response — is `ok=False`. Silent degradation of
-a detection layer is the failure operators must hear about.
-
-Key resolution goes through `keyloader` (FILE > env > keyring). Key and
-endpoint are resolved BEFORE the limiter, so a call that cannot happen spends
-no fleet token.
-
-Invariant 4 ("the caught bytes never return"): `reason` carries only fixed
-labels, exception TYPE names and a bounded HTTP status — never input text,
-response text or a stringified exception.
+Owns the key, the pinned endpoint, the request payload and the strict response
+parse; transport, pacing and transport-failure reasons belong to `vendor_http`.
+Anything that prevents a clean classification is `ok=False`. Key and endpoint
+resolve before the limiter, so a call that cannot happen spends no fleet token.
+`reason` carries only fixed labels, exception type names and a bounded HTTP
+status.
 """
 from __future__ import annotations
 
@@ -37,20 +25,12 @@ _DEFAULT_URL = "https://api.lakera.ai/v2/guard"
 def _is_trusted_endpoint(url: str) -> bool:
     """True only for the exact Lakera Guard HTTPS destination.
 
-    `LAKERA_GUARD_URL` is an operator input, and the next thing that happens to
-    the URL is that `Bearer <the shared Lakera key>` is attached to it. Scheme,
-    host, port, credentials, path, query and fragment therefore form one
-    allowlisted destination rather than independent best-effort checks.
-
-    The raw spelling must be ASCII before case normalization, preventing
-    Unicode case-folding confusables from becoming an allowlisted hostname.
-    The round-trip check then rejects raw bytes that `urlsplit` silently
-    strips, while normalizing only scheme casing because `urlunsplit` lowers
-    it. It also distinguishes a bare trailing `?` or `#` from no
-    query/fragment. Raw netloc matching rejects spellings such as an empty or
-    zero-padded port even when `.port` normalizes them to `None` or `443`.
-    Accessing `.port` can raise for malformed and out-of-range values, which
-    makes the whole unverified endpoint invalid.
+    The operator-supplied URL gets the shared key attached as a bearer token, so
+    the whole URL is one allowlisted destination. It must be ASCII before case
+    folding, so confusables cannot fold into the hostname. The round trip rejects
+    bytes `urlsplit` drops and tells a bare `?` or `#` from none. Raw netloc
+    matching rejects an empty or zero-padded port that `.port` would normalize, and
+    `.port` raising makes the URL invalid.
     """
     if not isinstance(url, str) or not url.isascii():
         return False
@@ -122,29 +102,19 @@ def ready() -> str | None:
 
 
 def check(text: str, *, max_wait_s: float | None = None) -> VendorResult:
-    """Classify `text` with Lakera Guard. FAIL-CLOSED at every step.
+    """Classify `text` with Lakera Guard, failing closed at every step.
 
-    The whole text goes in ONE request, unchunked. The Community plan lists an
-    8k-token maximum; measured 2026-10-24 with the production key and project
-    policy, Guard flagged an injection placed at ~10k tokens in ~12k tokens of
-    benign prose and passed the same text without it. Larger sizes are
-    unmeasured. See README "Prompt size".
+    The whole text goes in one request, unchunked (README "Prompt size").
 
-    Reasons (closed vocabulary):
-      * `lakera_unavailable:key-config-error` — `*_FILE` set but unreadable
-      * `lakera_unavailable:no-key`           — no key configured
-      * `lakera_unavailable:url-config-error` — `LAKERA_GUARD_URL` is not the
-                                                exact trusted endpoint
-      * `lakera_unavailable:throttled` / `:service-unavailable` /
-        `:limiter-error` / `:<ExcType>[:<status>]` / `:bad-response`
-                                              — see `vendor_http.paced_post`
-      * `lakera_unavailable:bad-response`     — unknown response shape
-      * `lakera:prompt_attack`                — flagged (ok=False, flagged=True)
-      * `pass`                                — clean, or only moderation/PII
-                                                detectors fired
+    Reasons:
+      * `lakera_unavailable:key-config-error`, `:no-key`, `:url-config-error` (not
+        the exact trusted endpoint), `:bad-response` (unknown response shape), or a
+        transport reason from `vendor_http.paced_post`
+      * `lakera:prompt_attack`: flagged (ok=False, flagged=True)
+      * `pass`: clean, or only moderation/PII detectors fired
 
-    `max_wait_s` is how long this call may wait for a fleet token; `None`
-    means `INJECTION_SCANNER_LAKERA_MAX_WAIT_S` (default 0).
+    `max_wait_s` is how long this call may wait for a fleet token; `None` means
+    `INJECTION_SCANNER_LAKERA_MAX_WAIT_S` (default 0).
     """
     resolved = _preflight()
     if isinstance(resolved, str):

@@ -1,11 +1,8 @@
-"""Attacker-adjacent file I/O primitives.
+"""Symlink-safe file writes for directories that a same-uid attacker (such as
+a prompt-injected agent) may manipulate.
 
-Consumers of the scanner persist rejected content and audit rows to
-directories a same-user attacker (e.g. a prompt-injected agent running
-under the same uid) may be able to manipulate. These helpers close the
-symlink-swap / TOCTOU window: every write goes through a parent-dir fd
-opened with O_NOFOLLOW, so no path component can be swapped for a
-symlink between our checks and the write.
+Every write goes through a parent-directory fd opened with O_NOFOLLOW, so no
+path component can be swapped for a symlink between the checks and the write.
 """
 from __future__ import annotations
 
@@ -18,14 +15,9 @@ from pathlib import Path
 def open_parent_dir(path: Path) -> int:
     """Open `path.parent` with O_DIRECTORY | O_NOFOLLOW.
 
-    Refuses to open if the parent is a symlink (ELOOP, or ENOTDIR on
-    kernels that report the O_DIRECTORY mismatch first). All writes issued
-    relative to the returned dir fd are pinned to that inode — even if an
-    attacker later renames or deletes `path.parent` in the filesystem
-    namespace, our writes still land on the original directory. Without
-    this, a same-user attacker who swaps the audit directory for a
-    symlink to a sensitive location mid-call would redirect every
-    subsequent audit write to attacker-chosen locations.
+    A symlinked parent fails (ELOOP, or ENOTDIR on kernels that report the
+    O_DIRECTORY mismatch first). Writes relative to the fd land in that directory
+    even if it is later renamed or replaced by a symlink.
     """
     return os.open(
         path.parent,
@@ -36,11 +28,8 @@ def open_parent_dir(path: Path) -> int:
 def atomic_write_excl(path: Path, content: str) -> None:
     """Write `content` to `path` atomically, failing if `path` exists.
 
-    Opens the parent dir with O_NOFOLLOW (so a symlinked parent is
-    rejected), then creates the file relative to that dir fd with
-    O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW. No path component of the
-    final write can be swapped between our checks and the write — the
-    parent fd pins the inode. Removes any partial file on failure.
+    Created relative to the parent fd with O_EXCL | O_NOFOLLOW; a partial file is
+    removed on failure.
     """
     parent_fd = open_parent_dir(path)
     name = path.name
@@ -65,11 +54,8 @@ def atomic_write_excl(path: Path, content: str) -> None:
 
 
 def append_jsonl_via_dirfd(path: Path, line: str) -> None:
-    """Append one line to `path`, opening via parent dir fd + O_NOFOLLOW.
-
-    Same parent-dir symlink guard as `atomic_write_excl`, but tailored
-    to append-mode for .jsonl audit logs.
-    """
+    """Append one line to `path` through the same parent-fd guard as
+    `atomic_write_excl`."""
     parent_fd = open_parent_dir(path)
     name = path.name
     try:
@@ -88,20 +74,13 @@ def write_rejection_audit(
     verdict,
     content: str,
 ) -> None:
-    """Append a one-line JSON audit record when content is rejected.
+    """Append a one-line JSON audit record for rejected content.
 
-    Self-contained diagnostic row: the full suspected-injection bytes are
-    written alongside the per-layer verdict so an operator (reading from
-    a bare terminal outside any LLM session) can tell what happened from
-    the audit log alone. The raw content is harvested directly from the
-    scanner's in-memory snapshot — it must NEVER be read back by any LLM.
-    Callers should keep `audit_path` in a directory that is deny-listed
-    for their agent's file-reading tools.
-
-    The caller owns directory creation: `audit_path.parent` must already
-    exist (and its symlink-resistance is enforced by
-    `append_jsonl_via_dirfd`). On OSError the failure is reported
-    generically to stderr — never including `content`.
+    The row carries the full suspected-injection bytes next to the verdict, for an
+    operator reading from a terminal outside any LLM session; no LLM may read it
+    back. Keep `audit_path` in a directory the agent's file-reading tools are
+    deny-listed from. `audit_path.parent` must already exist. An OSError is
+    reported to stderr without `content`.
     """
     import datetime
     record = {

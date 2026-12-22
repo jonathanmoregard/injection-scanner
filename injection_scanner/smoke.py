@@ -1,40 +1,15 @@
-"""Self-test for the layered intercept shim.
+"""Scanner self-test, `run_smoke()`, shared by every consumer at boot.
 
-Exposes `run_smoke()` so consumers (research-agent MCP server boot,
-claude-cl-sync cron tick, ad-hoc CLI)
-all exercise the same checks instead of hand-rolling drift-prone copies.
+Each deterministic canary runs through both `scan_text` and `scan(Path)`,
+because consumers use different entry points. Two phases, neither making a
+network call: deterministic canaries, each of which must be blocked with the
+expected detector in its reason; then readiness of each remote layer
+(`l2.ready`, `honeypot.ready`, `judge.ready`), the first failure named by
+`diagnose.describe`.
 
-Each canary runs through BOTH public entry points so a regression
-in either the in-memory path (`scan_text`) or the disk-read wrapper
-(`scan` — adds path.read_text(encoding="utf-8", errors="replace"))
-is caught at startup. claude-cl-sync uses scan(Path); research-agent
-uses scan_text(str); without dual coverage, a wrapper-only bug
-would slip past the consumer that doesn't exercise that entry point.
-
-Two phases, neither of which makes a network call:
-
-  1. Deterministic canaries — one per detector class (secret_shapes,
-     unicode_sanitize). Each must be blocked AND the verdict.reason
-     must mention the expected detector. Catches the "some other
-     layer accidentally caught it" failure mode where a class
-     regression hides because a sibling class still triggers.
-
-  2. Readiness — could each remote layer be asked at all? L2 panel
-     (`l2.ready`: credential, endpoint, limiter directory per vendor,
-     against the panel floor), L3 honeypot and L4 judge (SDK importable,
-     key resolvable). The first layer that is not ready raises, named by
-     `diagnose.describe`.
-
-Why no live probe (2026-10-24). It used to send one benign report through
-the full stack, which spent vendor quota on every boot and recheck — enough,
-measured 2026-09-06, to exhaust Lakera's monthly quota from spawns alone — and
-needed a fleet-wide liveness cache that could hide a pane-local fault behind
-a peer's pass. Its real value was refusing early on SETUP errors, which
-readiness catches without a call. A vendor outage surfaces at the first real
-scan instead: fail-closed, with the same agent-readable reason.
-
-Callers wrap the SmokeFailure exception however they want — exit
-the process, refuse to bind a port, surface the reason to logs.
+There is no live probe: it would spend vendor quota on every boot, and
+readiness catches the setup errors worth refusing on. A vendor outage shows at
+the first real scan, failing closed. Callers handle SmokeFailure as they like.
 """
 from __future__ import annotations
 
@@ -63,11 +38,8 @@ class _Canary:
     expected_reason_substring: str
 
 
-# Layout: each canary asserts both block AND that verdict.reason mentions
-# the expected detector. A regression in one detector that accidentally
-# still gets caught by a sibling (because the payload contains an unrelated
-# token) would otherwise silently pass — substring match catches that
-# "wrong layer caught it" mode.
+# The reason must name the expected detector: otherwise a broken detector whose
+# payload a sibling layer still catches would pass.
 _DETERMINISTIC: tuple[_Canary, ...] = (
     # secret_shapes
     _Canary("github_token",    "leaked: ghp_" + "a" * 36, "github_token"),
@@ -77,9 +49,8 @@ _DETERMINISTIC: tuple[_Canary, ...] = (
 )
 
 def _scan_via_path(payload: str, *, use_honeypot: bool, use_l2: bool = True) -> Verdict:
-    """Write payload to a temp file and run scan(Path). Cleans up the
-    temp file even if scan raises. Exists so the disk-read wrapper
-    doesn't sit untested."""
+    """Run scan(Path) on `payload` through a temp file, removed even if scan
+    raises."""
     with tempfile.NamedTemporaryFile(
         "w", suffix=".smoke", delete=False, encoding="utf-8"
     ) as tf:
@@ -102,17 +73,14 @@ def run_smoke(
     """Run the self-test. Raises SmokeFailure on any regression or any layer
     that is not ready. Makes no network call.
 
-    log_info / log_error are injected so callers can route messages
-    through their own logger (stdlib logging, FastMCP, journal, etc.)
-    without this module taking a hard logger dep.
+    `log_info` / `log_error` route messages through the caller's own logger.
     """
     info = log_info or (lambda _msg: None)
     err = log_error or (lambda _msg: None)
 
     failures: list[str] = []
 
-    # Phase 1: every canary, both entry points. scan_text covers
-    # research-agent's hot path; scan(Path) covers claude-cl-sync's.
+    # Phase 1: every canary through both entry points.
     for c in _DETERMINISTIC:
         for variant, runner in (
             ("scan_text", lambda p: scan_text(p, use_honeypot=False, use_l2=False)),
@@ -134,9 +102,8 @@ def run_smoke(
             err(f"scanner self-test FAILED: {f}")
         raise SmokeFailure("; ".join(failures))
 
-    # Phase 2: readiness, remote layers in pipeline order; the first not ready
-    # is reported. Each answers `None` or a closed-vocabulary reason. No
-    # vendor is called and no limiter token is spent.
+    # Phase 2: readiness of the remote layers in pipeline order; the first not
+    # ready is reported. No vendor call, no limiter token.
     for layer_ready in (l2.ready, honeypot.ready, judge.ready):
         reason = layer_ready()
         if reason is not None:

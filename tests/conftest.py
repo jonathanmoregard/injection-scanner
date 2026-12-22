@@ -1,28 +1,11 @@
-"""Suite-wide isolation for the on-disk per-vendor L2 limiters.
+"""Suite-wide isolation for the on-disk per-vendor L2 limiters, autouse.
 
-`injection_scanner.throttle` keeps a token bucket and a circuit breaker in a
-JSON file under `$INJECTION_SCANNER_CACHE_DIR` (default
-`~/.cache/injection-scanner`). Two consequences the test suite has to
-neutralise, autouse, for EVERY test rather than per-file:
-
-  1. Without an override, a unit run would read and write the developer's or
-     the CI runner's real cache directory — shared state between test
-     processes, and a suite that could leave a fleet-wide breaker open.
-     `tmp_path` is function-scoped, so each test gets a private directory.
-
-  2. With the production defaults (`burst=10`, `backoff_base_s=300`), tests
-     that legitimately call `lakera.check()` more than ten times, or that raise
-     a 429 and then expect the NEXT call to report a different HTTP status,
-     would start seeing `lakera_unavailable:throttled` instead. That is not a
-     regression in those tests; it is the limiter doing its job in a context
-     where pacing is meaningless. So the suite runs the limiter in its
-     documented "off" configuration — `MIN_INTERVAL_S=0` (bucket always full)
-     plus `BACKOFF_MAX_S=0` (every breaker delay clamps to zero). There is no
-     feature flag to set; this IS the off switch, spelled as inputs.
-
-Tests that exercise the limiter opt back in: either by constructing a
-`CrossProcessLimiter` with an explicit `LimiterConfig` and an injected clock,
-or by `monkeypatch.setenv`-ing the specific budget they mean to test.
+Each test gets a private `INJECTION_SCANNER_CACHE_DIR` under `tmp_path`, so no
+run touches a real cache or leaves a fleet-wide breaker open. The limiter runs
+in its "off" configuration (`MIN_INTERVAL_S=0`, `BACKOFF_MAX_S=0`): tests that
+call an adapter more than `burst` times, or expect a status after a 429, would
+otherwise see `throttled`. Tests that exercise the limiter opt back in with an
+explicit `LimiterConfig` and clock, or with `monkeypatch.setenv`.
 """
 from __future__ import annotations
 
@@ -38,13 +21,9 @@ _SOCKET_ESCAPE_HATCHES = frozenset(
 def pytest_configure(config: pytest.Config) -> None:
     """Install one socket embargo before collection and keep it until exit.
 
-    pytest-socket normally swaps the constructor during each test's setup and
-    restores it during teardown. That leaves module import, collection, and
-    fixture finalizers outside the embargo, and lets imports cache the real
-    constructor before a test starts. Its options have already been parsed and
-    its configure hook has run by the time this tests/ conftest is registered,
-    so remove only its per-test lifecycle hooks and retain its mature guarded
-    socket implementation for the whole remaining pytest process.
+    pytest-socket's per-test swap leaves import, collection and fixture finalizers
+    outside the embargo, and lets imports cache the real constructor. So its
+    per-test hooks are removed and its socket guard stays on for the whole process.
     """
     if config.getoption("--force-enable-socket"):
         raise pytest.UsageError(
@@ -76,11 +55,9 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
                 f"{item.nodeid} uses {', '.join(used)}"
             )
 
-# Every per-vendor environment variable the limiter and the shared transport
-# read, minus the cache dir (set below rather than cleared), for every vendor
-# in the L2 panel. Listed explicitly so a new knob or vendor has to be added
-# here on purpose — a stray value in the developer's shell must never change
-# what the suite measures.
+# Every per-vendor variable the limiter and transport read, except the cache
+# dir. Listed so a new knob has to be added on purpose: a stray value in the
+# developer's shell must not change what the suite measures.
 _VENDORS = ("LAKERA", "MODEL_ARMOR")
 _VENDOR_KNOBS = (
     "MIN_INTERVAL_S",
@@ -99,10 +76,8 @@ _LIMITER_ENV = tuple(
 )
 
 
-# The panel floor and Model Armor's credential, endpoint ids, size cap and
-# monthly budget. Cleared so the suite always measures the documented default
-# floor (2) and an unconfigured Model Armor, whatever the developer's shell
-# exports.
+# Cleared so the suite measures the default panel floor and an unconfigured
+# Model Armor.
 _PANEL_ENV = (
     "INJECTION_SCANNER_L2_MIN_VERDICTS",
     "MODEL_ARMOR_CREDENTIALS_FILE",

@@ -1,85 +1,33 @@
-"""Cross-process rate limiting for the hosted L2 classifiers.
+"""Cross-process rate limiting for the hosted L2 classifiers, plus
+`MonthlyBudget`, a monthly allowance for a vendor that bills past its free tier
+instead of refusing.
 
-One limiter per vendor (`CrossProcessLimiter.from_env(<vendor>)`), each with
-its own `INJECTION_SCANNER_<VENDOR>_*` inputs and its own state file. The
-history below is Lakera's, which is why the module exists. `MonthlyBudget`,
-at the end, is the other shared ledger: a monthly allowance for a vendor that
-bills past its free tier instead of refusing.
+One limiter per vendor (`CrossProcessLimiter.from_env(<vendor>)`): a token
+bucket and a circuit breaker in one JSON state file, every operation a
+read-modify-write under an exclusive `fcntl.flock`. Many independent processes
+share one vendor account; with N of them, at most
+`burst + elapsed / min_interval_s` calls reach the vendor in any window of
+length `elapsed`, none while the breaker is open, and N is not in the bound.
 
-Lakera Guard is called from ONE function — `injection_scanner.lakera.check()`
-— by several independent processes that share a single Lakera account: a
-research-agent MCP server per Claude Code pane (boot smoke, degraded recheck,
-per-report scan), the CI `smoke` job, the CI `eval` job, and ad-hoc local
-`eval` runs. Measured 2026-09-05: from ~15:00 local, Lakera answered HTTP 429
-to roughly three of every four calls (190-280 ms, immediate server-side
-rejection), about one success per 4-5 minutes fleet-wide regardless of how
-many attempts were made. Nothing in the code reacted: `check()` failed closed
-on the spot, every caller retried on its own schedule, and no process knew
-what any other had just done.
+Wall-clock `time.time()`, because `time.monotonic()` is not comparable across
+processes. A clock stepping backwards clamps elapsed at zero, so it can delay
+calls but never mint tokens.
 
-This module is the shared memory those processes were missing. One token
-bucket plus one circuit breaker, both in a single JSON file under the cache
-directory, every operation a read-modify-write under an exclusive
-`fcntl.flock`. The aggregate guarantee is the point: with N processes sharing
-the file, at most `burst + elapsed / min_interval_s` calls reach Lakera in any
-window of length `elapsed`, and zero while the breaker is open. N does not
-appear in the bound, so adding a pane or a CI runner cannot raise the ceiling.
+A 429 or 503 opens the breaker and a success closes it, unless that call was
+issued before the trip: a straggler must not undo the fleet's decision.
 
-Wall-clock `time.time()` throughout, deliberately. `time.monotonic()` is not
-comparable across processes, and this state is read by processes that did not
-exist when it was written. A clock that steps BACKWARDS is handled by clamping
-elapsed at zero, so a step can delay calls but can never mint tokens.
+Fails closed. `acquire` returns `ALLOWED`, `THROTTLED` (quota breaker or empty
+bucket), `SERVICE_UNAVAILABLE` (service breaker) or `ERROR` (limiter
+unusable), and the caller rejects on the last three; telling quota from service
+outage lets intercept use its degraded quota path for quota only. A limiter
+that cannot write its state refuses. A corrupt, truncated or foreign-schema
+state file is replaced by a fresh state, so a torn file cannot brick every
+scanner.
 
-A 429 or 503 opens the breaker and a 200 closes it — but NOT every 200. At the
-default burst the OPENING calls of an outage are in flight together across the
-fleet, so a call issued while Lakera was still answering can land after its
-peers have already collected their 429s and shut the gate. Letting that
-straggler reset the breaker would cancel a decision nine other processes just
-made and walk the fleet straight back into the throttle it had correctly
-detected. So the state carries `tripped_at`, `record_success` takes the moment
-its own call was ISSUED, and a success older than the trip is ignored.
-`lakera.check` reads that moment immediately after `acquire` returns, off the
-same wall clock this module writes.
-
-Fail-closed, like every other layer. The four outcomes are `ALLOWED`,
-`THROTTLED` (quota breaker or bucket empty), `SERVICE_UNAVAILABLE` (service
-breaker), and `ERROR` (the limiter itself is unusable — unwritable directory,
-lock wait exceeded, IO error). `lakera.check` turns the latter three into fixed
-closed-vocabulary reasons, which reject the report exactly as any other outage
-does. Distinguishing quota from a service outage lets the intercept layer use
-its strict degraded quota path without treating a 503 as quota pressure. A
-limiter that cannot
-write its state REFUSES rather than waving calls through: a silent fail-open
-would re-enable the storm this module exists to stop. `record_success` and
-`record_throttled` swallow their own errors for the same reason — if the state
-cannot be written, the very next `acquire` fails the same way and refuses, so
-a broken limiter can never turn into a hammer.
-
-A corrupt, truncated or foreign-schema state file is NOT an error: it is
-replaced by a fresh state (full bucket, breaker closed). A torn file after a
-crash must not brick every scanner on the machine, and the breaker re-learns
-within one 429.
-
-Invariant 4 ("the caught bytes never return") applies here in an unusual
-direction. `Retry-After` is server-supplied TEXT and a hostile or buggy server
-can put anything in it. It is parsed into a clamped number INSIDE this module
-(`_parse_retry_after`) and the string itself is never stored in the state
-file, never logged, and never interpolated into a reason. `backoff_max_s` caps
-the PARSED value both when it is WRITTEN and again when state is READ back,
-so neither an absurd header nor a wall clock that stepped backwards can park
-the fleet for longer than one `backoff_max_s`.
-
-There is NO on/off switch. "Off" is `min_interval_s=0` (bucket always full)
-plus `backoff_max_s=0` (every breaker delay clamps to zero); the test suite
-runs in exactly that configuration and nobody should want it in production. A
-feature flag shipped defaulted-off is the failure mode the
-`avoiding-unrequested-feature-flags` rule exists to prevent.
-
-Every limit is an INPUT (`LimiterConfig.from_env`), never a constant fitted to
-today's numbers. The defaults follow the ONE limit Lakera publishes (the
-Community plan's 10,000 requests per month) and are retuned by changing env
-values or these defaults when the dashboard shows a different tier — never by
-editing the algorithm.
+`Retry-After` is server text: it becomes a clamped number here and is never
+stored, logged or put in a reason. There is no on/off switch: "off" is
+`min_interval_s=0` plus `backoff_max_s=0`, as in the tests. Every limit is an
+input (`LimiterConfig.from_env`); retune through env, not the algorithm.
 """
 from __future__ import annotations
 
@@ -99,21 +47,17 @@ from datetime import UTC, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-# Bumped only when the on-disk shape changes. A file carrying any other value
-# is FOREIGN, not corrupt, and is discarded the same way: an older or newer
-# scanner sharing the cache directory must never be able to hand this one a
-# bucket it would misread.
+# Bumped only when the on-disk shape changes. Any other value is foreign and
+# discarded like a corrupt file, so another scanner version sharing the
+# directory cannot hand this one a bucket it would misread.
 _SCHEMA = 2
 
 # ---------- environment variable names ----------
 
 ENV_CACHE_DIR = "INJECTION_SCANNER_CACHE_DIR"
 
-# Per-vendor knobs are `INJECTION_SCANNER_<VENDOR>_<SUFFIX>`, built by
-# `vendor_env`: Lakera's are `INJECTION_SCANNER_LAKERA_MIN_INTERVAL_S` and so
-# on, Model Armor's `INJECTION_SCANNER_MODEL_ARMOR_MIN_INTERVAL_S`. Each vendor
-# is a separate account with its own limits, so each gets its own inputs and
-# its own state file; the algorithm is shared.
+# Per-vendor knobs are `INJECTION_SCANNER_<VENDOR>_<SUFFIX>` (`vendor_env`).
+# Each vendor is a separate account, so each has its own inputs and state file.
 ENV_MIN_INTERVAL_S = "MIN_INTERVAL_S"
 ENV_BURST = "BURST"
 ENV_BACKOFF_BASE_S = "BACKOFF_BASE_S"
@@ -128,32 +72,15 @@ _VENDOR_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 
 # ---------- defaults + clamps ----------
 #
-# Set from measurement on 2026-09-06, not from a guess (full findings in
-# ~/.local/state/claude-tasks/research-agent/findings-lakera-limits.md).
+# Lakera publishes one limit, the Community plan's 10,000 requests a month,
+# one every 4.3 minutes. The defaults sit under it: 300 s sustained is 12 calls
+# an hour; a burst of 10 lets a multi-pane session restore without refusals;
+# and the breaker waits minutes, because recovery takes tens of minutes and a
+# short retry only spends the budget on 429s. On a paid tier, loosen through
+# env.
 #
-# Lakera publishes exactly ONE limit: the Community plan's 10,000 requests per
-# month. That is 13.9 per hour, one every 4.3 minutes — and it equals the
-# trickle measured through the 2026-09-05 throttle ("one success per 4-5
-# minutes fleet-wide regardless of attempt count"), which is what identifies
-# the monthly quota, rather than some unpublished QPS ceiling, as the thing the
-# fleet was hitting. Overnight, 25 calls in 30 minutes were accepted before
-# ~40 minutes of 429s, so Lakera's own bucket is roughly 25-50 deep with a slow
-# refill.
-#
-# The defaults sit UNDER that: 300 s sustained is 12 calls/hour against the
-# quota's 13.9; a burst of 10 lets one multi-pane session restore through
-# without being refused; and the breaker waits MINUTES rather than seconds
-# because recovery was observed to take tens of minutes, so a 30 s retry would
-# simply re-spend the budget on 429s. For scale: research-agent boot smokes
-# alone ran ~632 per day before the boot smoke stopped probing (~19k/month,
-# about twice the entire quota) — spawn frequency, not scan volume, is what
-# exhausts this account.
-#
-# The plan tier is visible only on the Lakera dashboard. On a paid tier every
-# knob loosens via env; the algorithm does not change.
-#
-# Each clamp is a RANGE, so a typo in an environment variable degrades to a
-# sane limiter instead of either disabling the bucket or parking the fleet.
+# Each clamp is a range, so a typo degrades to a sane limiter instead of
+# disabling the bucket or parking the fleet.
 
 DEFAULT_MIN_INTERVAL_S = 300.0
 DEFAULT_BURST = 10
@@ -169,27 +96,16 @@ BACKOFF_MAX_RANGE = (0.0, 86400.0)
 LOCK_WAIT_RANGE = (0.0, 60.0)
 MAX_WAIT_RANGE = (0.0, 86400.0)
 
-# Fixed by design, not configurable: the lock is held for microseconds, so a
-# 50 ms retry is already generous, and a 1 s poll ceiling means a process
-# waiting for a token re-reads often enough to notice that a PEER finished
-# early (returned a token, or closed the breaker) rather than sleeping through
-# the whole computed gap on stale state.
+# Fixed: the lock is held for microseconds, and a 1 s poll ceiling lets a waiter
+# notice a peer that returned a token or closed the breaker early.
 _LOCK_RETRY_SLEEP_S = 0.05
 _MAX_POLL_SLEEP_S = 1.0
 
-# A token is a whole call, so anything within this of one IS one.
-#
-# Refill is an ACCUMULATION under the lock — `tokens += elapsed /
-# min_interval_s`, one read-modify-write per poll — so a waiter that naps ten
-# times for a tenth of the interval lands on 0.9999999999999999, not 1.0.
-# Compared against a bare `>= 1.0` that waiter then computes a residual gap of
-# ~1e-15 s and sleeps for it; at today's timestamps one ULP of a float wall
-# clock is ~2.4e-7 s, so the nap cannot move the clock and `acquire` spins
-# until its budget runs out — measured as a hang under the injected clock in
-# tests/test_throttle.py::test_a_positive_wait_budget_sleeps_until_a_token_arrives.
-# 1e-9 of a token is 300 ns of budget at the default interval: dust, not a
-# call, so this can never mint one. Paired with the `max(0.0, ...)` in
-# `_attempt`, which keeps the subtraction from writing a negative balance.
+# A token is a whole call, so anything within this of one is one. Refill
+# accumulates per poll, so ten naps of a tenth of the interval reach
+# 0.9999999999999999; against a bare `>= 1.0` the remaining wait is below one
+# ULP of the wall clock and `acquire` spins until its budget runs out. 1e-9 of
+# a token cannot mint a call.
 _TOKEN_EPSILON = 1e-9
 
 # `backoff_base_s * 2 ** (failures - 1)` raises OverflowError past ~1024
@@ -207,15 +123,8 @@ def _clamp_float(value: float, bounds: tuple[float, float]) -> float:
 def env_float(name: str, default: float, bounds: tuple[float, float]) -> float:
     """A float from the environment: malformed -> default, then clamp.
 
-    NaN is turned back explicitly. It parses fine, survives `min`/`max`
-    unchanged on CPython, and would then make every comparison in `acquire`
-    false — a limiter that neither allows nor refuses.
-
-    PUBLIC because `vendor_http.py` parses non-limiter knobs (timeouts) with
-    it. They want exactly this contract — "every limit is an input with a
-    range", malformed to the default, NaN refused — and one audited
-    implementation of it beats two. `env_int` is public for the same reason:
-    `l2.py` and `lakera.py` bound their knobs with it.
+    NaN is refused too: it survives `min`/`max` and would make every comparison in
+    `acquire` false. Public, because vendor_http parses its timeouts with it.
     """
     raw = os.environ.get(name)
     value = default
@@ -230,13 +139,8 @@ def env_float(name: str, default: float, bounds: tuple[float, float]) -> float:
 
 
 def env_int(name: str, default: int, bounds: tuple[int, int]) -> int:
-    """`env_float`'s integer twin: malformed -> default, then clamp.
-
-    No finiteness check is needed — `int()` refuses `inf`, `nan` and `1.5`
-    outright, so everything that survives the parse is already a whole number
-    a range can bound. PUBLIC for `lakera.MAX_RESPONSE_BYTES_RANGE`, which is
-    a limit in bytes and wants exactly this contract.
-    """
+    """`env_float`'s integer twin. `int()` already refuses `inf`, `nan` and
+    `1.5`."""
     raw = os.environ.get(name)
     value = default
     if raw is not None:
@@ -251,42 +155,15 @@ def env_int(name: str, default: int, bounds: tuple[int, int]) -> int:
 def cache_dir() -> Path:
     """The limiter's state directory.
 
-    Two ways an operator's value can fail to name one directory fleet-wide,
-    both handled here rather than discovered later:
+    `~` is expanded, and a value still not absolute falls back to the default: a
+    relative path resolves per process, giving each its own full bucket.
 
-      * `~` is shell syntax, not path syntax. Unexpanded it becomes a literal
-        directory NAMED `~` under whatever the cwd happens to be.
-      * a RELATIVE path resolves per process, so every process finds its own
-        full bucket and paces itself perfectly against nobody — silently
-        recreating the exact failure this module exists to prevent.
-
-    So the value is expanded, and anything still not absolute degrades to the
-    default: a misconfigured directory falls back to a sane one, the same way
-    an out-of-range number falls back to its clamp.
-
-    TOTAL by contract. `expanduser()` RAISES on a `~user` it cannot resolve,
-    and this runs inside `from_env()`, which callers reach outside
-    `acquire`'s try/except — an escaping exception there would abort the whole
-    scan instead of failing it closed.
-
-    That contract is why the WHOLE body is guarded and not just the
-    `expanduser()` call. `Path.home()` raises `RuntimeError` too, whenever
-    `HOME` is unset AND the uid has no `/etc/passwd` entry — the ordinary
-    state of a scratch container, a `docker run --user 1234`, and some CI
-    runners. There is no home directory to name in that case, so the fallback
-    is a per-uid directory under the system temp dir: ABSOLUTE, because a
-    relative path gives every process its own private budget and silently
-    recreates the storm this module exists to stop; and PER-UID, because a
-    fixed name under a world-writable `/tmp` would collide with (or be
-    unwritable because of) another user's file. It is not durable across
-    reboots, which costs one reset bucket — strictly better than a scan that
-    aborts. Paired with `lakera.check`, which wraps the `from_env()` +
-    `acquire()` pair so even a failure here fails the report closed rather
-    than crashing the scan.
-
-    The per-uid NAME does not by itself make the directory private — anyone
-    can create it first under a world-writable temp dir — so ownership is
-    verified before every use, in `_require_own_directory`.
+    Never raises, since an escaping exception would abort the scan instead of
+    failing it closed. `expanduser()` and `Path.home()` can raise (no `HOME` and
+    no passwd entry, as in some containers); the fallback is then a per-uid
+    directory under the system temp dir, absolute, and per uid so another user's
+    directory cannot collide with it. The name does not make it private:
+    `_require_own_directory` checks ownership before every use.
     """
     try:
         raw = os.environ.get(ENV_CACHE_DIR)
@@ -339,21 +216,17 @@ class LimiterConfig:
     usable `Retry-After`. Doubles per consecutive failure."""
 
     backoff_max_s: float
-    """Cap on EVERY breaker delay, a server-supplied `Retry-After` included.
-    Applied on write and again on read, so it bounds the blast radius of a
-    bad header AND of a stored instant a backwards clock left in the
-    future — one knob, and no way to be shut for longer than it says."""
+    """Cap on every breaker delay, `Retry-After` included. Applied on write and
+    again on read, so neither a bad header nor a backwards clock step can shut the
+    fleet for longer."""
 
     lock_wait_s: float
     """Bounded wait for the flock before `acquire` gives up with `ERROR`."""
 
     @classmethod
     def from_env(cls, vendor: str) -> "LimiterConfig":
-        """One vendor's limits from `INJECTION_SCANNER_<VENDOR>_*`.
-
-        Every vendor starts from the same defaults (measured against Lakera's
-        published quota, see above) and is retuned through its own variables.
-        """
+        """One vendor's limits from `INJECTION_SCANNER_<VENDOR>_*`, starting from the
+        shared defaults."""
         def env(suffix: str) -> str:
             return vendor_env(vendor, suffix)
 
@@ -375,8 +248,8 @@ class LimiterConfig:
 
 
 class Decision(enum.Enum):
-    """What `acquire` concluded. A closed vocabulary; `lakera.check` maps each
-    member to one fixed reason literal and never formats anything else."""
+    """What `acquire` concluded, a closed vocabulary: `vendor_http.paced_post`
+    maps each member to one fixed reason and formats nothing else."""
 
     ALLOWED = "allowed"
     THROTTLED = "throttled"
@@ -384,22 +257,9 @@ class Decision(enum.Enum):
     ERROR = "error"
 
     def __bool__(self) -> bool:
-        """Refuse truthiness. Every member of an ordinary Enum is truthy.
-
-        So `if limiter.acquire():` READS as "was it allowed?" and MEANS "did it
-        return a member?", which THROTTLED and ERROR both do. A call site
-        written that way waves through exactly the two outcomes this module
-        exists to stop — and in the fail-OPEN direction, silently, from a line
-        that looks right: the storm the limiter was built to prevent,
-        re-enabled by a spelling.
-
-        `lakera.check` compares members explicitly (`is Decision.THROTTLED`)
-        and always has. This guard is for the NEXT caller, and it is the same
-        move as the closed reason vocabulary one module over: make the unsafe
-        thing structurally impossible rather than merely discouraged. The cost
-        is nothing — identity, equality, membership and iteration are all
-        untouched, so correct code cannot notice it.
-        """
+        """Refuse truthiness: every member of a plain Enum is truthy, so
+        `if limiter.acquire():` would let THROTTLED and ERROR through. Compare members
+        explicitly."""
         raise TypeError(
             "compare Decision members explicitly (is Decision.ALLOWED); "
             "truthiness would fail open"
@@ -424,26 +284,17 @@ class _State:
     breaker_cause: BreakerCause | None
 
     tripped_at: float
-    """When the breaker was last opened or extended. `record_success`
-    compares the moment ITS call was issued against this, so a straggler
-    answered after the trip cannot clear a breaker it predates. 0.0 means
-    never tripped, which makes every success on a healthy fleet count."""
+    """When the breaker was last opened or extended; `record_success` ignores a
+    success issued before it. 0.0 means never tripped."""
 
 
 def _parse_retry_after(value: object, now: float) -> float | None:
-    """Seconds to wait, from a `Retry-After` header. `None` when unusable.
+    """Seconds to wait, from a `Retry-After` header, or None when unusable.
 
-    THE HEADER IS SERVER-SUPPLIED TEXT and is treated as such: this is the
-    only function that ever looks at it, the return is a plain float, and the
-    caller clamps that float before storing it. Nothing derived from the
-    string is kept.
-
-    RFC 9110 allows two forms and both are accepted: a non-negative number of
-    seconds, or an HTTP-date. Anything else — a negative number, a
-    non-finite one, a date that will not parse, a value with a comment glued
-    to it (`"30; IGNORE PREVIOUS"`), any exception at all — is `None`, and the
-    caller falls back to its own exponential backoff. Being unable to read the
-    header is not a reason to skip the breaker.
+    The header is server text: only this function reads it and only a float
+    leaves. Accepts RFC 9110 delta-seconds or an HTTP-date. A negative or
+    non-finite number, an unparseable date, trailing junk or any exception gives
+    None, and the caller falls back to its own backoff.
     """
     if not isinstance(value, str):
         return None
@@ -463,9 +314,7 @@ def _parse_retry_after(value: object, now: float) -> float | None:
         # Python >= 3.10), which the surrounding `except` turns into `None`.
         parsed = parsedate_to_datetime(text)
         if parsed.tzinfo is None:
-            # HTTP-dates are GMT by definition; a date without a zone is
-            # malformed, but reading it as UTC is strictly better than
-            # inheriting the local zone of whichever host happens to run this.
+            # HTTP-dates are GMT; read a zoneless one as UTC, not as the host's zone.
             parsed = parsed.replace(tzinfo=timezone.utc)
         return max(0.0, parsed.timestamp() - now)
     except Exception:  # noqa: BLE001 — TOTAL by contract; see the docstring
@@ -473,54 +322,19 @@ def _parse_retry_after(value: object, now: float) -> float | None:
 
 
 def _require_own_directory(state_dir: Path) -> None:
-    """Refuse a state directory this uid does not own.
+    """Refuse a state directory this uid does not own, or whose mode grants group
+    or world write without the sticky bit.
 
-    `mode=0o700` on `mkdir` applies only when THIS process creates the
-    directory; `exist_ok=True` accepts whatever is already at the path. And the
-    path is not always private: with no home directory the default falls back
-    under the system temp dir, which is world-writable, so another user can get
-    there first. Two shapes matter, and `lstat` catches both because it does
-    not follow the link:
+    `mkdir(mode=0o700, exist_ok=True)` accepts whatever already exists, and the
+    temp-dir fallback is world-writable, so another user can get there first.
+    `lstat` catches a symlink (which would redirect every state write) and a
+    foreign directory; a writable mode would let anyone plant a symlink at the
+    fixed lock or tmp name. Any of these hands the fleet's budget to a third
+    party, so the answer is to refuse, not repair. Only the final component is
+    checked.
 
-      * a SYMLINK, which redirects every state write to a directory of their
-        choosing;
-      * a directory owned by someone else (0777 or otherwise), which they can
-        also write.
-
-    Either turns the fleet's shared budget into an object a third party
-    controls — they could hold the breaker open and deny the scanner, or keep
-    it closed and restore the storm this module exists to stop. It is also the
-    one place attacker-influenced state could re-enter the limiter, so the
-    answer is to refuse, not to repair.
-
-    Called from `file_lock`, so it guards EVERY user of the cache directory
-    rather than the limiter alone: the budget ledger reaches it too. A planted
-    state file would let a foreign file steer the fleet's pacing. Each caller
-    reaches this inside a guard that renders a raise as its own safe default —
-    the limiter's `ERROR` -> `limiter-error` fail-closed reject.
-
-    Ownership is necessary and NOT sufficient, which is the third shape:
-
-      * a directory this uid owns whose MODE grants group or world write.
-        `mkdir(mode=0o700)` applies only when this process creates it, so a
-        pre-existing directory — or one a later `chmod` widened, or one an
-        earlier permissive umask made — can be 0777 and still owned here.
-        Anyone who can write it can plant a symlink at either of the fixed
-        names inside (`<name>-throttle.lock`, `<name>-throttle.json.tmp`), and
-        the tmp open carries `O_TRUNC`. `O_NOFOLLOW` on those opens is the
-        other half of that fix; this is the half that keeps the link from
-        being plantable at all.
-
-    STICKY is the documented exception. `/tmp` is 0o1777 and is the ancestor
-    the tempdir fallback lives under, not the state directory itself (the
-    per-uid directory this module creates there is 0o700); in a sticky
-    directory only an entry's owner can unlink or rename it, which is exactly
-    the property the refusal is protecting. Refusing sticky would break the
-    fallback for no gain.
-
-    Only the FINAL component is checked: a hostile ancestor is beyond what a
-    cache path can defend against and belongs to whoever configured
-    `INJECTION_SCANNER_CACHE_DIR`.
+    Called from `file_lock`, so it guards the budget ledger too. Callers render
+    the raise as their fail-closed default.
     """
     info = os.lstat(state_dir)
     if not stat.S_ISDIR(info.st_mode):
@@ -539,60 +353,24 @@ def _require_own_directory(state_dir: Path) -> None:
 def file_lock(lock_path: Path, wait_s: float, *, clock=time.time, sleep=time.sleep):
     """Exclusive `flock` over `lock_path`, bounded by `wait_s`.
 
-    The file is opened FRESH for every operation, so the lock also serialises
-    threads inside one process: flock is associated with the open file
-    description, and each `os.open` makes its own. flock is released by the
-    kernel when the holder dies, so there are no stale locks to reap after a
-    crash. The parent directory is created `0700` if it is missing, and is then
-    refused unless this uid owns it AND its mode does not grant group or world
-    write (`_require_own_directory`). The lock itself is opened `O_NOFOLLOW`,
-    so a link planted at its fixed name is an error rather than a redirect.
+    A fresh fd per call, so the lock also serialises threads (flock belongs to the
+    open file description), and the kernel releases it when a holder dies. The
+    directory is created 0700 and checked by `_require_own_directory`; the lock
+    file opens `O_NOFOLLOW`.
 
-    Two limits on that guarantee, both real and both accepted:
-
-      * the lock lives on an INODE, not on a path. Deleting the lock file while
-        a holder still has it open lets the next opener create a fresh inode
-        and lock that instead, and the two then run concurrently believing they
-        are exclusive. So a wipe of the cache directory is the one window in
-        which exclusion is genuinely lost — and it is also the only way two
-        processes can collide on the shared `.tmp` name in
-        `atomic_write_json`. Clearing the directory is an operator action on
-        state that is rebuilt on the next call, so the cost of losing that race
-        is one reset bucket.
-      * flock is advisory and is EMULATED on some filesystems. Over NFS it is
-        mapped onto POSIX locks, and on some overlay and network mounts it
-        degrades to a no-op. The cache directory is expected to be local disk;
-        a fleet sharing it over NFS gets pacing that is best-effort rather than
-        guaranteed.
-
-    `LOCK_NB` plus a retry, rather than a blocking `LOCK_EX`, because the wait
-    has to be BOUNDED: a wedged peer must degrade to a caught `TimeoutError`
-    (which the limiter renders as a fail-closed reject) rather than hanging a
-    scan forever.
-
-    Shared by the limiter and the monthly budget ledger, which keep different
-    files in the same directory under the same discipline.
+    Limits: the lock is on an inode, so deleting the lock file while it is held
+    loses exclusion (wiping the cache directory costs one reset bucket); and flock
+    is emulated or a no-op on some network and overlay filesystems, so the
+    directory belongs on local disk. `LOCK_NB` with retries keeps the wait
+    bounded: a wedged peer becomes a `TimeoutError`, not a hung scan. Shared by
+    the limiter and the budget ledger.
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _require_own_directory(lock_path.parent)
-    # Same coercion `acquire` applies to its own budget, and it points the same
-    # way: an unusable value becomes 0.0, i.e. one non-blocking attempt and
-    # then `TimeoutError`. The budget is what BOUNDS the loop below, so a value
-    # that survives into the arithmetic decides whether the loop can end at
-    # all, and the failure is not a wrong wait — it is a hang.
-    #
-    # NaN is the case that matters. `deadline` becomes NaN, `clock() >=
-    # deadline` is False for every clock reading there will ever be, and a
-    # contended lock polls at 20/s forever — in a function whose entire
-    # contract is that a wedged peer degrades to a BOUNDED `TimeoutError`
-    # rather than hanging a scan or a boot. `+inf` is the same shape by another
-    # route, and a non-numeric value raised `TypeError` out of a context
-    # manager whose callers are written to expect `TimeoutError`.
-    #
-    # Sanitised HERE rather than in the callers because `file_lock` is public
-    # and shared: the limiter and the budget ledger both reach it,
-    # both happen to pass an `env_float`-clamped value today, and the next
-    # caller should not have to know that this arithmetic is load-bearing.
+    # A non-numeric, negative or non-finite wait becomes 0.0: one attempt, then
+    # TimeoutError. NaN matters most, since `clock() >= deadline` would never be
+    # true and a contended lock would poll forever. Checked here because
+    # `file_lock` is public.
     try:
         wait_s = float(wait_s)
     except (TypeError, ValueError):
@@ -600,12 +378,9 @@ def file_lock(lock_path: Path, wait_s: float, *, clock=time.time, sleep=time.sle
     if not math.isfinite(wait_s) or wait_s < 0.0:
         wait_s = 0.0
     deadline = clock() + wait_s
-    # `O_NOFOLLOW`: the name is FIXED, so a link planted at it would put the
-    # fleet's flock on an inode of somebody else's choosing — and the file is
-    # created if absent, so the plant does not even have to race a writer. The
-    # link raises `ELOOP`, which is an ordinary `OSError` here: the limiter
-    # renders it `ERROR` -> `limiter-error`. Paired with `_require_own_directory`, which is what keeps the link
-    # from being plantable, and with the same flag in `atomic_write_json`.
+    # The name is fixed and the file is created if absent, so a planted link would
+    # put the fleet's flock on an inode of someone else's choosing. ELOOP surfaces
+    # as `limiter-error`.
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         while True:
@@ -627,31 +402,15 @@ def file_lock(lock_path: Path, wait_s: float, *, clock=time.time, sleep=time.sle
 
 
 def atomic_write_json(path: Path, payload: dict) -> None:
-    """Write `payload` to `path` via `<path>.tmp` + `os.replace`.
+    """Write `payload` to `path` via `<path>.tmp` and `os.replace`, inside
+    `file_lock`.
 
-    The replace is atomic, so a reader without the lock — or a process killed
-    mid-write — never sees a half-written file. Callers build `payload` by
-    NAMING its fields, so a field added to some upstream structure tomorrow is
-    invisible here until it is added on purpose.
-
-    There is deliberately NO fsync: what this package keeps in the cache
-    directory is a pacing hint rebuilt on the next call,
-    not a ledger, and paying a disk flush on every scan to protect it would be
-    the wrong trade. The exposure is a power loss, after which the file may be
-    torn or empty; every reader in this package treats that as unusable and
-    falls back to its own safe default.
-
-    The file is created 0o600 explicitly rather than inheriting whatever umask
-    is in force, so it does not depend on this module having been the one to
-    create the 0o700 directory around it. And it is opened `O_NOFOLLOW`: the
-    tmp name is FIXED and this open carries `O_TRUNC`, so a symlink planted at
-    it was a write-anything primitive bounded only by what this uid can write
-    — the target truncated to zero, then filled with the limiter's JSON. The
-    link now raises `ELOOP`, which every caller already renders as its own
-    fail-closed default. `os.replace` needs no such flag: rename operates on
-    the link itself and never on what it points at.
-
-    Shared by the limiter and the budget ledger. Call it inside `file_lock`.
+    Readers never see a half-written file. No fsync: after a power loss a torn
+    file is read as unusable (a fresh limiter state, an ERROR from the budget
+    ledger). Created 0o600 regardless of umask, and opened `O_NOFOLLOW` because
+    the tmp name is fixed and the open truncates, so a planted link would be a
+    write-anything primitive. `os.replace` acts on a link itself and needs no such
+    flag.
     """
     tmp = path.parent / (path.name + ".tmp")
     fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -664,8 +423,6 @@ class CrossProcessLimiter:
     """A token bucket + circuit breaker shared through one file.
 
     `state_dir` holds `<name>-throttle.json` and `<name>-throttle.lock`.
-    `clock` and `sleep` are constructor keywords so tests can drive simulated
-    time exactly; production takes the `time` module defaults.
     """
 
     def __init__(
@@ -703,25 +460,14 @@ class CrossProcessLimiter:
     def acquire(self, max_wait_s: float = 0.0) -> Decision:
         """Spend one token, waiting up to `max_wait_s` seconds for one.
 
-        `max_wait_s = 0` (the production default) returns on the first pass:
-        `ALLOWED` or `THROTTLED`, sub-millisecond, no network. A positive
-        budget blocks until a token is available AND the breaker is closed, or
-        the deadline passes.
+        0 returns on the first pass, `ALLOWED` or `THROTTLED`. A positive budget
+        blocks until a token is available and the breaker is closed, or the deadline
+        passes. The `0.0` default is not `INJECTION_SCANNER_<VENDOR>_MAX_WAIT_S`: that
+        applies only where a caller passes `default_max_wait_s(vendor)`, so a bare
+        `acquire()` never blocks.
 
-        Note what the `0.0` in the signature is and is not. It is this
-        method's own default, NOT the value of
-        `INJECTION_SCANNER_<VENDOR>_MAX_WAIT_S`: nothing here reads that
-        variable, and it takes effect only where a caller threads
-        `default_max_wait_s(vendor)` through — which every adapter does for callers
-        that name no budget of their own. Calling `acquire()` bare therefore
-        ignores the operator's configured wait, deliberately, so that a
-        caller which has not thought about waiting never blocks by accident.
-
-        Never raises. Every failure of the limiter itself becomes `ERROR`,
-        which the caller renders as a fail-closed reject. That is deliberately
-        wider than "OSError and ValueError": `intercept.scan_text` does not
-        wrap `lakera.check`, so an exception escaping here would abort the
-        scan instead of rejecting the report.
+        Never raises: every failure of the limiter itself becomes `ERROR`, which the
+        caller renders as a fail-closed reject.
         """
         budget = max_wait_s
         try:
@@ -749,34 +495,16 @@ class CrossProcessLimiter:
             return Decision.ERROR
 
     def record_success(self, started_at: float) -> None:
-        """Called on any HTTP 200, flagged or not, by the caller that got it.
+        """Called on any HTTP 200, flagged or not, with the time the call was issued.
 
-        A 200 means the account is evidently not throttling us, so the breaker
-        closes and the consecutive-failure count resets — provided this call
-        can actually vouch for the present. `started_at` is the wall-clock
-        instant the call was ISSUED (the caller reads the clock right after
-        `acquire` returns `ALLOWED`), and a success that STARTED before the
-        breaker tripped is discarded.
-
-        Without that rule one straggler undoes the fleet's whole decision. At
-        the default burst ten processes call at once; when Lakera turns, their
-        429s arrive and shut the gate while an earlier call is still in
-        flight, and its 200 — describing a Lakera that no longer exists —
-        would reset `failures` and `open_until` outright. Measured on the
-        pre-fix code: seven `record_throttled` calls (failures=7, shut for
-        3600 s) followed by one stale `record_success` left failures=0 and the
-        gate wide open. Pinned by
-        tests/test_throttle.py::test_a_success_issued_before_the_trip_does_not_close_the_breaker
-        and its `_after_` twin, which keeps the half-open probe working.
-
-        Swallows its own errors: if the state cannot be written, the next
-        `acquire` fails the same way and refuses.
+        Closes the breaker and resets the failure count, unless `started_at` is before
+        the last trip: a straggler issued before the fleet's 429s describes a vendor
+        that no longer exists. Swallows its own errors; the next `acquire` fails the
+        same way and refuses.
         """
         try:
-            # Same coercion `acquire` applies to its budget, and the fallback
-            # points the same way: an unusable timestamp reads as the epoch,
-            # i.e. older than any trip, so it is DISCARDED rather than allowed
-            # to clear a breaker it cannot describe.
+            # An unusable timestamp reads as the epoch, older than any trip, so it is
+            # discarded.
             try:
                 started_at = float(started_at)
             except (TypeError, ValueError):
@@ -805,13 +533,9 @@ class CrossProcessLimiter:
     ) -> None:
         """Open the breaker after a quota or service refusal.
 
-        `retry_after` is the RAW header value and goes no further than
-        `_parse_retry_after`, which turns it into a number or `None`. The
-        number is clamped to `backoff_max_s` before it is stored, so a hostile
-        or buggy `Retry-After: 999999999` cannot park the fleet.
-
-        No token is spent and none is returned: the bucket accounts for calls
-        made, and this call was made.
+        `retry_after` is the raw header and goes no further than `_parse_retry_after`;
+        the result is clamped to `backoff_max_s` before it is stored. No token is
+        spent or returned: the call was made.
         """
         try:
             # Unknown caller input must never become the quota value that
@@ -840,19 +564,12 @@ class CrossProcessLimiter:
                 # eligible for degraded scanning.
                 if cause is BreakerCause.SERVICE or not service_was_open:
                     st.breaker_cause = cause
-                # The instant the fleet learned it was being refused. Every
-                # throttle refreshes it, so a success must have been issued
-                # after the MOST RECENT trip to be allowed to clear it — see
-                # `record_success`.
+                # Every throttle refreshes it, so a success must postdate the most recent trip
+                # to clear the breaker.
                 st.tripped_at = now
-                # Cap the bucket at a single token, so that what comes out the
-                # far side of the outage is a PROBE and not a herd. Without
-                # this a full default bucket (ten) is still sitting there when
-                # `open_until` passes, and the fleet answers a server that has
-                # only just stopped refusing with ten simultaneous calls — the
-                # stampede that re-trips the breaker and earns the next,
-                # longer backoff. Paired with the refill rule in `_attempt`,
-                # which keeps the shut period from converting into tokens.
+                # At most one token survives the outage, so the first call after it is a probe
+                # rather than a herd that re-trips the breaker. `_attempt`'s refill rule keeps
+                # the shut period from turning into tokens.
                 st.tokens = min(st.tokens, 1.0)
                 self._save(st)
         except Exception:  # noqa: BLE001 — see the docstring
@@ -861,31 +578,18 @@ class CrossProcessLimiter:
     # ---------- internals ----------
 
     def _attempt(self) -> tuple[float | None, BreakerCause | None]:
-        """One locked pass: wait plus the cause of an open breaker, if any.
+        """One locked pass: the wait and, for an open breaker, its cause.
 
-        A `None` wait means a token was spent. A token-bucket wait has no
-        breaker cause and is quota-equivalent; an open breaker returns its
-        persisted closed-vocabulary cause.
-
-        Note what is saved on the REFUSING branches: the refill is persisted
-        even when the call is turned down, so a process that polls does not
-        keep re-deriving the same elapsed window, and `updated_at` stays the
-        single source of truth for refill accounting.
+        A `None` wait means a token was spent; a bucket wait has no cause and counts
+        as quota. The refill is saved even when refusing, so `updated_at` stays the
+        single reference for refill.
         """
         with self._locked():
             now = self._clock()
             st = self._load(now)
-            # Time spent with the breaker OPEN does not refill the bucket, so
-            # refill is measured from the later of "last touched" and "the
-            # breaker closed". Two things follow, and both are the point:
-            # while shut this is zero, so nothing accrues; and once it opens
-            # the outage cannot be redeemed retroactively for the tokens it
-            # would have earned. Advancing `updated_at` alone is not enough —
-            # if no caller happens to arrive during the outage, the whole shut
-            # window is still sitting in the gap when the next one does.
-            # `max(0.0, ...)` is the separate guard for a clock that stepped
-            # BACKWARDS: elapsed goes to zero rather than negative, so a step
-            # can delay calls but never mint or confiscate tokens.
+            # Refill counts from the later of the last update and the breaker's close, so
+            # an outage never turns into tokens, even when no caller arrived during it.
+            # `max(0.0, ...)` keeps a backwards clock step from minting or taking tokens.
             refill_since = max(st.updated_at, st.open_until)
             elapsed = max(0.0, now - refill_since)
             if self._config.min_interval_s <= 0.0:
@@ -898,14 +602,11 @@ class CrossProcessLimiter:
             st.updated_at = now
 
             if now < st.open_until:
-                # Breaker open. No token is spent — the call is not happening,
-                # so it must not be billed against the bucket.
+                # Breaker open: no call is made, so no token is spent.
                 wait = st.open_until - now
                 cause = st.breaker_cause
             elif st.tokens >= 1.0 - _TOKEN_EPSILON:
-                # See `_TOKEN_EPSILON`: accumulated refill lands just short of
-                # a whole token, and a bare `>= 1.0` turns that dust into an
-                # unservable wait.
+                # See `_TOKEN_EPSILON`.
                 st.tokens = max(0.0, st.tokens - 1.0)
                 self._save(st)
                 return None, None
@@ -917,16 +618,9 @@ class CrossProcessLimiter:
             return wait, cause
 
     def _locked(self):
-        """This limiter's own lock: `file_lock` over `<name>-throttle.lock`,
-        bounded by `lock_wait_s` and driven by the INJECTED clock and sleep,
-        so the lock-timeout test runs in microseconds and production still
-        gets `time.time` / `time.sleep` from the constructor defaults.
-
-        A wedged peer therefore degrades to a `TimeoutError`, which `acquire`
-        catches and renders as `ERROR` — a fail-closed reject — rather than
-        hanging a scan forever. So does a state directory this uid does not
-        own, which `file_lock` refuses before it locks anything.
-        """
+        """`file_lock` over this limiter's lock file, with the injected clock and
+        sleep. A wedged peer or a foreign directory raises, which `acquire` turns into
+        `ERROR`."""
         return file_lock(
             self._lock_path,
             self._config.lock_wait_s,
@@ -945,17 +639,12 @@ class CrossProcessLimiter:
         )
 
     def _load(self, now: float) -> _State:
-        """Read the state, or synthesize a fresh one.
+        """Read the state, or a fresh one if the file is missing, torn, the wrong
+        shape, a foreign schema or non-finite.
 
-        A missing file, truncated or non-JSON contents, wrong shape, foreign
-        schema, or a non-finite number resets to a fresh state. A real read
-        I/O failure propagates to `acquire`, which converts it to
-        `Decision.ERROR` so an unreadable budget cannot fail open.
-
-        A torn file after a crash must not brick every scanner on the box, and
-        the breaker re-learns within one 429. `json.loads` accepts bare
-        `NaN`/`Infinity`, which is why the finiteness check is explicit rather
-        than implied by `float()`.
+        A real read error propagates, and `acquire` turns it into `ERROR`. The
+        finiteness check is explicit because `json.loads` accepts `NaN` and
+        `Infinity`.
         """
         try:
             obj = json.loads(self._state_path.read_text(encoding="utf-8"))
@@ -981,42 +670,24 @@ class CrossProcessLimiter:
         return _State(
             tokens=min(max(tokens, 0.0), float(self._config.burst)),
             updated_at=updated_at,
-            # `backoff_max_s` has to bound the delays this module OBEYS, not
-            # merely the ones it writes. `open_until` is an ABSOLUTE instant,
-            # written by whichever process saw the 429 and read by processes
-            # that did not exist then; a clock stepping BACKWARDS (NTP
-            # correction, VM resume) leaves it arbitrarily far in the future
-            # with nothing able to recover — no call is made, so no 200
-            # arrives, so `record_success` can never fire to clear it, and the
-            # fleet stays shut until a human deletes the file. Clamping on the
-            # way in makes the cap self-healing, and is a no-op for every
-            # value `record_throttled` legitimately stores.
+            # Capped on read too: `open_until` is an absolute instant, and after a
+            # backwards clock step it could sit far in the future with no call, and so no
+            # 200, to clear it. A no-op for every value `record_throttled` writes.
             open_until=min(open_until, now + self._config.backoff_max_s),
             failures=max(failures, 0),
             breaker_cause=breaker_cause,
-            # A trip cannot have happened in the future. A backwards clock
-            # would otherwise leave `tripped_at` ahead of every timestamp any
-            # caller can report, so every success would read as stale and the
-            # breaker would need a human to clear it. Clamping here is a no-op
-            # for every value `record_throttled` legitimately writes, exactly
-            # like the `open_until` cap above.
+            # A trip cannot be in the future; after a backwards clock step every success
+            # would otherwise read as stale.
             tripped_at=min(tripped_at, now),
         )
 
     def _save(self, st: _State) -> None:
-        """Persist the bucket + breaker, inside the lock.
+        """Persist the bucket and breaker, inside the lock.
 
-        Only the seven fields below are written; the payload is built by NAMING
-        them, so a field added to `_State` tomorrow is invisible until it is
-        added here on purpose. `atomic_write_json` does the tmp + `os.replace`
-        (and the 0o600 creation), so no reader ever sees a half-written bucket.
-
-        Its lack of an fsync is the deliberate trade documented there. The
-        exposure is a power loss, after which the file may be torn or empty;
-        `_load` reads that as unusable and returns `_fresh`, a full bucket with
-        the breaker closed. That is the fail-OPEN direction, and it is the
-        deliberate choice: a machine that just lost power must come back able
-        to scan, and the breaker re-learns within one 429.
+        The payload names its fields, so a new `_State` field is not written until it
+        is added here. A file torn by a power loss loads as `_fresh`, a full bucket:
+        fail-open on purpose, so a machine that lost power can scan again, and the
+        breaker re-learns within one 429.
         """
         atomic_write_json(
             self._state_path,
@@ -1076,26 +747,17 @@ class Reservation:
 class MonthlyBudget:
     """A fleet-wide allowance per UTC calendar month, shared through one file.
 
-    For a vendor whose free tier is a monthly allowance with no server-side
-    cap: past the allowance the vendor bills rather than refuses, so the only
-    thing that can stop the spend is this ledger. `reserve(amount)` is called
-    BEFORE each request with the vendor's own size estimate; the caller
-    releases the reservation when the vendor did not bill the call.
+    For a vendor that bills past its free tier instead of refusing, so only this
+    ledger stops the spend. `reserve(amount)` runs before each request with the
+    vendor's size estimate; the caller releases it when the vendor did not bill.
+    Same `file_lock` discipline as the limiter, so concurrent reservations cannot
+    overspend.
 
-    `state_dir` holds `<name>-budget.json` and `<name>-budget.lock`, under the
-    same `file_lock` discipline as the limiter (fresh fd per operation,
-    bounded wait, `0700` directory refused unless owned and not group/world
-    writable, `O_NOFOLLOW` opens). The lock serialises threads and processes
-    alike, so concurrent reservations can never overspend.
-
-    The ledger is `{"schema", "month": "YYYY-MM", "used"}`. A missing file is
-    an empty month. A charge in a LATER month than the stored one starts that
-    month at zero; a clock that stepped back into an earlier month keeps the
-    stored count, so a step can delay calls but never mint a budget.
-
-    Unlike the limiter's pacing state, an unreadable, torn or foreign ledger
-    is an ERROR, not a reset: resetting would re-mint a month of billable
-    calls. The operator deletes `<name>-budget.json` to start the month over.
+    The ledger is `{"schema", "month": "YYYY-MM", "used"}`. A missing file is an
+    empty month, a later month starts at zero, and a clock stepped back into an
+    earlier month keeps the count. Unlike the limiter, an unreadable, torn or
+    foreign ledger is an ERROR, not a reset, which would re-mint a month of
+    billable calls; delete `<name>-budget.json` to start the month over.
     """
 
     def __init__(

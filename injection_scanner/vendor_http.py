@@ -1,32 +1,16 @@
-"""Hardened HTTP transport shared by every hosted L2 classifier adapter.
+"""Hardened HTTP transport shared by the hosted L2 classifier adapters.
 
-An adapter (`lakera`, `modelarmor`) owns its credential, its pinned endpoint,
-its request payload and its strict response parse. Everything between "send
-these bytes to that URL" and "here is the decoded JSON, or a fail-closed
-reason" lives here, once:
+An adapter owns its credential, pinned endpoint, payload and response parse.
+The rest lives here once: no redirects and no ambient proxy (`_OPENER`), so a
+credential-bearing request reaches only the pinned endpoint; a capped read and
+an exact HTTP 200 contract (`_post`); JSON that rejects duplicate keys at every
+depth; reasons from the exception type name and a bounded status only
+(`transport_reason`); and fleet-wide pacing per vendor (`paced_post`).
 
-  * no redirects and no ambient proxy (`_OPENER`), so a credential-bearing
-    request goes to the pinned endpoint and nowhere else;
-  * a capped read and an exact HTTP 200 contract (`_post`);
-  * JSON decoding that rejects duplicate keys at every depth;
-  * caller-visible reasons built from the exception TYPE name plus a bounded
-    HTTP status only (`transport_reason`), never `str(e)`;
-  * fleet-wide pacing per vendor (`paced_post`): one
-    `throttle.CrossProcessLimiter` per vendor name, opened by that vendor's 429
-    or 503 and closed by that vendor's decoded 200.
-
-Every input is per vendor: `INJECTION_SCANNER_<VENDOR>_TIMEOUT`,
-`INJECTION_SCANNER_<VENDOR>_MAX_RESPONSE_BYTES` and the limiter's
-`INJECTION_SCANNER_<VENDOR>_*` knobs.
-
-Invariant (honeypot-manufacturing Invariant 4, "the caught bytes never
-return"): no reason built here carries any fragment of the request, the
-response, a header or an exception message. Server-supplied text (a reason
-phrase, an error body, `Retry-After`) is either discarded or handed to the
-limiter, which parses it to a clamped number.
-
-No new dependency: stdlib `urllib.request`. `_post` is the one network seam,
-monkeypatchable so tests never open a socket.
+No reason built here carries any fragment of the request, the response, a
+header or an exception message; server text is discarded, or parsed to a
+clamped number by the limiter. `_post` is the one network seam, monkeypatched
+in tests.
 """
 from __future__ import annotations
 
@@ -48,22 +32,16 @@ from injection_scanner.throttle import (
     vendor_env,
 )
 
-# The per-request socket timeout: an input, clamped to a range because both
-# ends fail silently. A non-finite or absurd value (`inf`, `1e9`) is a valid
-# float, so the scan would HANG instead of failing closed; a negative one makes
-# `urlopen` raise on the spot, so every scan reads as a vendor outage instead
-# of the typo it is. 1 s is the smallest value that completes a round trip;
-# 120 s is generous for a slow classifier.
+# Clamped because both ends fail silently: `inf` or `1e9` would hang a scan
+# instead of failing it closed, and a negative value makes every scan read as a
+# vendor outage.
 ENV_TIMEOUT = "TIMEOUT"
 DEFAULT_TIMEOUT_S = 10.0
 TIMEOUT_RANGE = (1.0, 120.0)
 
-# How many response bytes are read. The timeout bounds how LONG a call takes;
-# this bounds how MUCH it can return. Without it a wedged proxy or hostile
-# server answering with gigabytes drives the process to the OOM killer — a
-# dead pane, not a fail-closed reject. 1 MiB is two orders of magnitude above
-# any real classifier verdict; the floor (4 KiB) still holds one, the ceiling
-# (64 MiB) keeps a typo from meaning "unbounded".
+# The timeout bounds how long a call takes; this bounds how much it returns, so
+# a hostile server cannot drive the process to the OOM killer. The ceiling
+# keeps a typo from meaning unbounded.
 ENV_MAX_RESPONSE_BYTES = "MAX_RESPONSE_BYTES"
 DEFAULT_MAX_RESPONSE_BYTES = 1_048_576
 MAX_RESPONSE_BYTES_RANGE = (4096, 67_108_864)
@@ -141,13 +119,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-# The default opener FOLLOWS 3xx and strips only `Content-*` headers, so the
-# credential header would be re-sent to whatever host `Location` names. No
-# endpoint used here has a legitimate redirect, so following is suppressed
-# outright rather than validated (a `Location` check races the host that
-# answers). `ProxyHandler({})` replaces environment-derived proxy routing with
-# an explicitly empty mapping; CPython then omits the empty handler from
-# `.handlers`, but passing it still suppresses the default ambient one.
+# The default opener follows 3xx and re-sends the credential header to whatever
+# host `Location` names. No endpoint here redirects legitimately, so redirects
+# are refused rather than validated. `ProxyHandler({})` replaces the ambient
+# proxy handler; CPython leaves the empty one out of `.handlers`, but passing it
+# still suppresses the default.
 def _build_opener():
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
@@ -218,13 +194,9 @@ def send(vendor: str, url: str, body: bytes, headers: dict) -> object:
 def transport_reason(vendor: str, e: BaseException) -> str:
     """`<vendor>_unavailable:<ExcType>`, plus `:<status>` for an HTTPError.
 
-    Never `str(e)` or anything else off the exception: an HTTPError's reason
-    phrase and body are server text, and a provider error body can echo the
-    request — the attacker-shaped report. The status is a range-checked
-    integer (`http_status.bounded_status`), at most three ASCII digits, and it
-    is what tells an expired key (401) from throttling (429) from an outage
-    (5xx). Only a real `HTTPError` gets a status, so every other exception
-    type renders as its bare type name by construction.
+    Nothing else off the exception: a reason phrase or error body is server text
+    that can echo the report. The status is a range-checked integer that tells an
+    expired key (401) from throttling (429) from an outage (5xx).
     """
     reason = f"{vendor}_unavailable:{type(e).__name__}"
     if isinstance(e, urllib.error.HTTPError):
@@ -233,14 +205,11 @@ def transport_reason(vendor: str, e: BaseException) -> str:
 
 
 def breaker_code(e: BaseException) -> int | None:
-    """The HTTP status as a bounded int, for BREAKER decisions only.
+    """The HTTP status as a bounded int, for breaker decisions only.
 
-    Separate from `transport_reason`: that decides what an operator reads,
-    this decides whether the whole fleet stops calling a vendor. `.code` can
-    be rebound or a raising property, so the read is guarded and
-    range-checked; anything implausible is `None` and leaves the breaker
-    alone. Only a real `HTTPError` can trip it — other exceptions say nothing
-    about our rate against the account.
+    Unlike `transport_reason`, this decides whether the whole fleet stops calling
+    a vendor. Only a real `HTTPError` can trip it; a raising or implausible `.code`
+    is `None` and leaves the breaker alone.
     """
     if not isinstance(e, urllib.error.HTTPError):
         return None
@@ -304,40 +273,25 @@ def paced_post(
     max_wait_s: float | None,
     before_send: Callable[[], VendorResult | None] | None = None,
 ) -> Reply:
-    """One paced POST for `vendor`. Never raises; fails CLOSED.
+    """One paced POST for `vendor`. Never raises; fails closed.
 
-    Call only once the request is certain to be sent (credential and
-    endpoint resolved): a call that cannot happen must not spend a token,
-    or one pane's botched config would starve the panes that work.
+    Call only once the request is certain to be sent: a call that cannot happen
+    must not spend a token, or one pane's broken config would starve the others.
 
-    Order, and why:
-      1. Build the vendor's limiter and `acquire` inside one guard. `from_env`
-         reads the environment and resolves the cache directory; an escape
-         here would abort the scan instead of rejecting one report.
-         THROTTLED -> `throttled`, SERVICE_UNAVAILABLE ->
-         `service-unavailable`, ERROR -> `limiter-error` (waving calls through
-         a broken limiter would restore the storm it exists to stop).
-      2. `started_at` is read after `acquire` returns (a waiting acquire can
-         block for minutes) and before the POST: `record_success` discards a
-         success issued before the breaker last tripped, so one straggler's
-         200 cannot cancel the fleet's decision.
-      3. A 429 opens the vendor's breaker with cause QUOTA, a 503 with cause
-         SERVICE — the two codes RFC 9110 pairs with `Retry-After`.
-      4. A decoded 200 records success whatever the verdict turns out to be:
-         transport liveness and content acceptance are separate claims.
+      1. Limiter construction and `acquire` share one guard. THROTTLED ->
+         `throttled`, SERVICE_UNAVAILABLE -> `service-unavailable`, ERROR ->
+         `limiter-error`: a broken limiter never waves a call through.
+      2. `started_at` is read after `acquire` (which can wait for minutes) and
+         before the POST, for `record_success`'s straggler rule.
+      3. A decoded 200 records success whatever the verdict.
 
-    The recorders are total by contract (they swallow their own errors), so
-    they are called unguarded.
+    The recorders swallow their own errors, so they are called unguarded.
+    `max_wait_s=None` means `INJECTION_SCANNER_<VENDOR>_MAX_WAIT_S` (default 0).
 
-    `max_wait_s=None` means `INJECTION_SCANNER_<VENDOR>_MAX_WAIT_S`
-    (default 0: refuse immediately).
-
-    `before_send`, if given, runs once the limiter has admitted the call and
-    before the POST; a `VendorResult` it returns is the reply and nothing is
-    sent. It is where a per-call allowance (Model Armor's monthly budget) is
-    charged, so a call the limiter refuses never spends it, and it may
-    complete `headers` in place (Model Armor's bearer token, chosen after the
-    limiter wait so it cannot expire while the call queues).
+    `before_send` runs after admission and before the POST; a `VendorResult` it
+    returns is the reply and nothing is sent. It charges per-call allowances
+    (Model Armor's budget) and may complete `headers` in place (a bearer token
+    that must not expire while the call queues).
     """
     started_at = 0.0
     try:
