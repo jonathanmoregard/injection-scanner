@@ -1,14 +1,7 @@
-"""Regression tests from the research-agent security review, 2026-10-03.
-
-1. The encoded-secret pass looked at only the first 200,000 characters and
-   stopped after 50 blobs, while research-agent delivers reports up to
-   512 KiB. Fifty harmless base64 strings (or 200k characters of filler) in
-   front of an encoded key hid it from the secret-shape rescan.
-2. The secret-shape rules had no entry for the eBay, Tradera and EUIPO
-   credentials that research-agent ships into its agent VM, and eBay's
-   OAuth token alphabet (`v^1.1#i^1#...`) defeated the generic bearer rule.
-
-All values below are FAKE canaries built at test time.
+"""The encoded-secret rescan covers a whole max-size report, and the
+secret-shape rules cover the eBay, Tradera and EUIPO credentials, including
+eBay's OAuth token alphabet (`v^1.1#i^1#...`), which the generic bearer rule
+misses. All values below are fake canaries built at test time.
 """
 from __future__ import annotations
 
@@ -47,8 +40,8 @@ def test_encoded_key_after_many_benign_blobs_is_caught():
 
 
 def test_blob_cap_cannot_be_exhausted_inside_a_max_size_report():
-    # Refuter (Codex) bypass of the first fix: exactly MAX_BLOBS harmless
-    # blobs (~150 KiB) in front of the key still fit in a 512 KiB report.
+    # Exactly MAX_BLOBS harmless blobs (~150 KiB) in front of the key still fit in
+    # a 512 KiB report.
     benign = " ".join(
         base64.b64encode(f"benign paragraph {i:05d}".encode()).decode()
         for i in range(6000)

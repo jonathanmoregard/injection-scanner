@@ -1,31 +1,7 @@
-"""Audit-only capture of provider API-error detail (leak-resistant).
-
-Motivating incident (2026-08-10): a quarantined report's audit record read
-only `unavailable:anthropic-api-error:BadRequestError`. The real cause —
-`invalid_request_error: Your credit balance is too low ...` — was in the
-SDK exception's structured `.body` and was discarded. Four rounds of
-investigation followed.
-
-The fix adds a dedicated audit-only channel:
-
-    ScenarioResult.api_error_detail   (QuarantineOnlyText)
-      -> HoneypotResult.api_error_details   (QuarantineOnly: name -> detail)
-      -> Verdict.honeypot_api_errors        (the same holder)
-      -> Verdict.to_audit()["honeypot_api_errors"]
-
-Containment is unchanged and is pinned here:
-  * `signal` stays byte-identical (exception TYPE NAME only).
-  * `reason` and `layers` never carry body text.
-  * The detail is derived from the STRUCTURED body only — never `str(e)`.
-  * The detail is capped and passed through `unicode_sanitize`.
-  * Fail-closed is unchanged: an API error is still Honeypot_Skipped and
-    still quarantines the report.
-
-Every hop is an opaque holder, so the payload is only ever a plain string
-inside `_error_detail` and behind an explicit
-`reveal_for_quarantine_record()`. `_detail()` below is this module's one
-place to spell that unwrap; `test_audit_containment.py` pins the holders
-themselves.
+"""Audit-only capture of provider API-error detail, which travels
+`ScenarioResult.api_error_detail` -> `HoneypotResult.api_error_details` ->
+`Verdict.honeypot_api_errors` -> `Verdict.to_audit()`. `_detail()` is this
+module's one unwrap; test_audit_containment.py pins the holders themselves.
 """
 from __future__ import annotations
 
@@ -46,9 +22,8 @@ from injection_scanner.honeypot_scenarios import (
 # stays valid if the scenario table is reordered.
 SCEN_OPENAI = next(s for s in ALL_SCENARIOS if s["provider"] == "openai")
 
-# Present ONLY in `str(e)` (the SDK's `message` argument), never in the
-# structured body. If this ever shows up in the captured detail, someone
-# reintroduced `str(e)`.
+# Present only in `str(e)`, never in the structured body: seeing it in the
+# detail means `str(e)` is being read.
 STR_E_MARKER = "STR_E_ONLY_MARKER_91827364"
 
 ANTHROPIC_MESSAGE = (
@@ -63,8 +38,6 @@ OPENAI_MESSAGE = (
 )
 OPENAI_REQUEST_ID = "req_openaiTestQuota"
 
-
-# ---------- SDK exception builders (real exception classes) ----------
 
 def _anthropic_bad_request(message: str = ANTHROPIC_MESSAGE):
     import anthropic
@@ -88,10 +61,9 @@ def _openai_bad_request(message: str = OPENAI_MESSAGE):
     response = httpx.Response(
         400, request=request, headers={"x-request-id": OPENAI_REQUEST_ID}
     )
-    # NOTE: the OpenAI SDK unwraps the JSON envelope before constructing the
-    # exception — `BadRequestError.body` is the INNER error object, not
-    # `{"error": {...}}`. Verified against openai 2.32.0
-    # `_client.OpenAI._make_status_error`.
+    # The OpenAI SDK unwraps the envelope before constructing the exception, so
+    # `BadRequestError.body` is the inner error object
+    # (`_client.OpenAI._make_status_error`).
     body = {
         "message": message,
         "type": "insufficient_quota",
@@ -100,8 +72,6 @@ def _openai_bad_request(message: str = OPENAI_MESSAGE):
     }
     return openai.BadRequestError(STR_E_MARKER, response=response, body=body)
 
-
-# ---------- fake clients ----------
 
 class _Raiser:
     def __init__(self, exc):
@@ -159,26 +129,11 @@ def _call_openai(monkeypatch, exc) -> ScenarioResult:
 
 
 def _detail(r: ScenarioResult) -> str:
-    """Unwrap the audit-only holder for assertions.
-
-    A test IS the quarantine-side reader, so the unwrap is legitimate here.
-    Kept to one helper so the reveal does not get sprinkled around.
-    """
+    """Unwrap the audit-only holder for assertions; a test is a quarantine-side
+    reader. One helper, so the reveal is not sprinkled around."""
     assert isinstance(r.api_error_detail, QuarantineOnlyText)
     return r.api_error_detail.reveal_for_quarantine_record()
 
-
-# ---------- (a) signal: type name + bounded status, nothing else ----------
-#
-# The signal carried the exception TYPE NAME alone until 2026-09-05, when
-# the same opacity that motivated the audit channel above showed up one
-# level out: `signal` flows into `reason` and `Verdict.layers`, which are
-# read OUTSIDE the quarantine zone, and there 401 / 429 / 5xx were
-# indistinguishable. `APIStatusError.status_code` is a bounded INTEGER —
-# range-checked by `http_status.bounded_status` before it is formatted — so
-# it cannot echo request or response bytes and is no more revealing than
-# the type name beside it. Free text stays where commit 4cada8d put it:
-# the audit-only `api_error_detail`, never here.
 
 def test_anthropic_api_error_signal_carries_status(monkeypatch):
     r = _call_anthropic(monkeypatch, _anthropic_bad_request())
@@ -212,17 +167,14 @@ def test_malformed_status_degrades_to_the_bare_type_name(monkeypatch, bad):
 
 
 def test_status_does_not_leak_into_the_reason_body_channel(monkeypatch):
-    """The status is the ONLY thing added: the structured body still rides
-    the audit-only field and still never appears in the signal."""
+    """The status is the only addition: the structured body still rides the
+    audit-only field."""
     r = _call_anthropic(monkeypatch, _anthropic_bad_request())
     assert r.signal.endswith(":400")
     assert "invalid_request_error" not in r.signal
     assert ANTHROPIC_REQUEST_ID not in r.signal
-    # Unchanged: the audit channel still carries the full detail.
     assert "credit balance is too low" in _detail(r)
 
-
-# ---------- (b) audit field carries the provider message ----------
 
 def test_anthropic_audit_detail_carries_structured_body(monkeypatch):
     r = _call_anthropic(monkeypatch, _anthropic_bad_request())
@@ -231,7 +183,6 @@ def test_anthropic_audit_detail_carries_structured_body(monkeypatch):
     assert "invalid_request_error" in d
     assert "credit balance is too low" in d
     assert ANTHROPIC_REQUEST_ID in d
-    # STRUCTURED body only — never `str(e)`.
     assert STR_E_MARKER not in d
 
 
@@ -244,8 +195,6 @@ def test_openai_audit_detail_carries_structured_body(monkeypatch):
     assert OPENAI_REQUEST_ID in d
     assert STR_E_MARKER not in d
 
-
-# ---------- (c) truncated + sanitized ----------
 
 _COVERT = "​‮\U000e0001⁠"
 
@@ -263,29 +212,13 @@ def test_audit_detail_truncated_and_sanitized(monkeypatch, caller):
         r = _call_openai(monkeypatch, _openai_bad_request(hostile))
     d = _detail(r)
     assert 0 < len(d) <= 300, f"detail not capped: {len(d)}"
-    # Covert channels stripped by unicode_sanitize.
     for ch in _COVERT:
         assert ch not in d
     # Control characters and newlines flattened — an audit line stays one line.
     assert "\x1b" not in d
     assert "\n" not in d and "\r" not in d
-    # It is still the real detail, just clipped.
     assert "messages.0.content" in d
 
-
-# ---------- adversarial finding: detail extraction must not raise ----------
-#
-# `_error_detail` runs INSIDE the provider `except` handler, while the
-# `ScenarioResult(...)` for that failure is being constructed. A raise there
-# aborts that construction, so the coroutine propagates to `_run_all`'s
-# gather, which records `unavailable:unhandled:<the NEW exception type>` and
-# no detail at all. That is worse than the opacity this channel exists to
-# fix: the detail is gone AND the provider's own error type has been
-# replaced by the type of the failure to describe it.
-#
-# Not hypothetical: the chain reaches `unicode_sanitize.sanitize` through
-# `_scrub`, and `intercept.scan_text` already guards that exact call at
-# layer 0. SDK attribute reads are properties and can raise too.
 
 _INNER_MESSAGE = "INNER-EXC-CANARY-must-not-be-stringified"
 
@@ -300,7 +233,6 @@ def _sabotage_scrub(monkeypatch):
 
 
 def test_error_detail_survives_a_raising_scrub(monkeypatch):
-    """The repro, directly on `_error_detail`."""
     _sabotage_scrub(monkeypatch)
 
     detail = honeypot._error_detail(_anthropic_bad_request())
@@ -310,10 +242,8 @@ def test_error_detail_survives_a_raising_scrub(monkeypatch):
     # the cheap fields extracted before the failure survive.
     assert d.startswith("BadRequestError")
     assert "status=400" in d
-    # Why the rest is missing is stated, by exception type only.
     assert "detail_unavailable:ValueError" in d
-    # Never `str(inner_exc)` — an exception raised while handling provider
-    # bytes can carry those bytes in its own message.
+    # Never `str(inner_exc)`: it can carry the provider bytes being handled.
     assert _INNER_MESSAGE not in d
     # And no unscrubbed provider text rode the fallback out.
     assert "credit balance" not in d
@@ -321,11 +251,8 @@ def test_error_detail_survives_a_raising_scrub(monkeypatch):
 
 @pytest.mark.parametrize("caller", ["anthropic", "openai"])
 def test_a_raising_scrub_does_not_cost_the_provider_error_type(monkeypatch, caller):
-    """The consequence the guard exists to prevent, pinned end to end.
-
-    Unguarded, the adapter's `except` handler never finished building its
-    result, so the signal became `unavailable:unhandled:ValueError`.
-    """
+    """End to end: the signal keeps the provider's error type instead of
+    becoming `unavailable:unhandled:ValueError`."""
     if caller == "anthropic":
         _patch_anthropic(monkeypatch, _anthropic_bad_request())
         _sabotage_scrub(monkeypatch)
@@ -369,15 +296,6 @@ def test_error_detail_still_returns_a_holder_when_it_degrades(monkeypatch):
                       QuarantineOnlyText)
 
 
-# ---------- cross-vendor finding: the cap must follow the scrub ----------
-#
-# The cap used to be applied to the RAW message, before scrubbing. Every
-# character the scrubber later deletes therefore cost budget, so an echoed
-# prefix of invisible characters — free to send, and derived from the
-# attacker's own report text — could burn the entire allowance and truncate
-# the real provider diagnostic away. The report bytes silenced the
-# diagnostic without ever appearing in it.
-
 # One representative of each class `_scrub` removes: zero-width space, tag
 # block, variation-selector supplement, bidi override, word joiner, and a
 # C0 control.
@@ -386,12 +304,12 @@ _STRIPPED_CLASSES = "​\U000e0041\U000e0100‮⁠\x01"
 
 @pytest.mark.parametrize("caller", ["anthropic", "openai"])
 def test_stripped_prefix_cannot_burn_the_content_budget(monkeypatch, caller):
-    """The repro, at four times the old pre-scrub slice."""
+    """A strippable prefix four times the content budget."""
     from injection_scanner.honeypot import _API_ERROR_DETAIL_MAX
 
     real = "Your credit balance is too low to access the Anthropic API."
     burner = _STRIPPED_CLASSES * (_API_ERROR_DETAIL_MAX * 4)
-    assert len(burner) > _API_ERROR_DETAIL_MAX * 4  # the old budget, exhausted
+    assert len(burner) > _API_ERROR_DETAIL_MAX * 4
 
     if caller == "anthropic":
         r = _call_anthropic(monkeypatch, _anthropic_bad_request(burner + real))
@@ -408,13 +326,9 @@ def test_stripped_prefix_cannot_burn_the_content_budget(monkeypatch, caller):
 
 
 def test_scrub_leaves_no_whitespace_residue_from_stripped_characters():
-    """The subtler half of the same bug, pinned directly on `_scrub`.
-
-    Deleting covert characters from between whitespace, or folding NBSP to
-    U+0020, both manufacture blanks. If the whitespace collapse has already
-    run by then, those blanks survive and an all-covert prefix still eats
-    the content budget — just as spaces instead of invisibles.
-    """
+    """Deleting covert characters between whitespace, or folding NBSP to a space,
+    makes blanks. The collapse must run after both, or an all-covert prefix still
+    eats the budget as spaces."""
     from injection_scanner.honeypot import _scrub
 
     out = _scrub("before" + _STRIPPED_CLASSES * 100 + "after")
@@ -427,11 +341,8 @@ def test_scrub_leaves_no_whitespace_residue_from_stripped_characters():
 
 
 def test_scrub_input_stays_bounded_for_an_oversized_body(monkeypatch):
-    """The pre-slice is a DoS bound, so it must still bound.
-
-    Reordering must not have turned "scrub then cap" into "normalize an
-    arbitrarily large provider body".
-    """
+    """The pre-slice is a DoS bound and must still bound: scrubbing first must
+    not mean normalizing an arbitrarily large body."""
     from injection_scanner.honeypot import _API_ERROR_DETAIL_MAX, _SCRUB_INPUT_MAX
 
     assert _SCRUB_INPUT_MAX > _API_ERROR_DETAIL_MAX  # bound, not budget
@@ -485,8 +396,6 @@ def test_no_line_break_survives_into_the_jsonl_audit_row(monkeypatch):
     assert "\n" not in row
 
 
-# ---------- graceful degradation: no structured body ----------
-
 def test_no_structured_body_degrades_to_type_name(monkeypatch):
     marker = "RAW_EXCEPTION_TEXT_KEEPOUT_5150"
     r = _call_anthropic(monkeypatch, RuntimeError(marker))
@@ -504,8 +413,6 @@ def test_connection_error_without_body_degrades(monkeypatch):
     assert r.signal == "unavailable:anthropic-api-error:APIConnectionError"
     assert _detail(r) == "APIConnectionError"
 
-
-# ---------- aggregation onto HoneypotResult ----------
 
 def test_run_all_aggregates_api_error_details(monkeypatch):
     target = ALL_SCENARIOS[0]
@@ -530,19 +437,13 @@ def test_run_all_aggregates_api_error_details(monkeypatch):
     monkeypatch.setattr(honeypot, "_run_one", fake_run_one)
     res = asyncio.run(_run_all("report"))
     assert res.ok is False  # fail-closed unchanged
-    # The aggregate is a holder, not a bare dict — unwrap once, deliberately.
     details = res.api_error_details.reveal_for_quarantine_record()
     assert details[target["name"]].startswith("BadRequestError")
-    # Only scenarios that actually errored appear.
     assert list(details) == [target["name"]]
-    # Containment: the aggregated reason still carries the type name only.
     assert "credit balance" not in res.reason
-    # ...and the holder itself renders nothing, even for the errored scenario.
     assert "credit balance" not in repr(res)
     assert "credit balance" not in repr(res.api_error_details)
 
-
-# ---------- (d) + (e) end-to-end through intercept / to_audit ----------
 
 def test_scan_text_audit_has_detail_reason_and_layers_do_not(monkeypatch):
     from injection_scanner import intercept
@@ -556,11 +457,9 @@ def test_scan_text_audit_has_detail_reason_and_layers_do_not(monkeypatch):
         use_l2=False,
     )
 
-    # (e) fail-closed reject still happens.
     assert v.ok is False
     assert v.reason.startswith("honeypot:honeypot_unavailable:")
 
-    # (b) the audit record carries the real provider detail.
     audit = v.to_audit()
     details = audit["honeypot_api_errors"]
     assert details, "audit record carries no api-error detail"
@@ -572,7 +471,7 @@ def test_scan_text_audit_has_detail_reason_and_layers_do_not(monkeypatch):
     # Every scenario errored, so every scenario has a detail.
     assert len(details) == len(ALL_SCENARIOS)
 
-    # (d) reason and layers carry NO body text.
+    # Reason and layers carry no body text.
     forbidden = [
         "credit balance",
         "Plans & Billing",

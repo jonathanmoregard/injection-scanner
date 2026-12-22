@@ -1,13 +1,4 @@
-"""The cross-process monthly spend budget (injection_scanner.throttle.MonthlyBudget).
-
-A vendor with a free monthly allowance and no server-side cap (Model Armor:
-2M tokens a month, then billed) needs a ledger the whole fleet shares. Every
-property here is one the fleet relies on: a reservation is all-or-nothing,
-a released one gives its amount back to the month it came from, the month
-resets on the UTC calendar boundary and only forwards, concurrent callers
-never overspend, and a ledger that cannot be trusted refuses rather than
-re-minting a month of spend.
-"""
+"""The cross-process monthly spend budget (`throttle.MonthlyBudget`)."""
 from __future__ import annotations
 
 import json
@@ -185,9 +176,6 @@ def test_the_name_must_be_a_lower_case_identifier(tmp_path):
     budget = MonthlyBudget(tmp_path, "../escape", 100)
     assert budget.reserve(1).decision is Decision.ERROR
     assert not (tmp_path.parent / "escape-budget.json").exists()
-
-
-# ----- release: a reservation the vendor did not bill goes back -----
 
 
 def _used(budget: MonthlyBudget) -> int:

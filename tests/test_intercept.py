@@ -1,4 +1,3 @@
-"""Tests for the layered intercept shim."""
 from __future__ import annotations
 
 import base64
@@ -10,8 +9,6 @@ import pytest
 from injection_scanner import secret_shapes, unicode_sanitize
 from injection_scanner.intercept import scan
 
-
-# ----- unicode_sanitize -----
 
 def test_strips_tag_block():
     # U+E0045 = ASCII smuggler 'E'
@@ -53,10 +50,8 @@ def test_benign_prose_untouched():
     assert r.text == text
 
 
-# ----- L0 invisibles expansion (Item A) -----
-
 def test_strips_variation_selector_supplement():
-    # U+E0100 — Butler/Goodside byte-smuggling channel. Counted as tag_hits.
+    # U+E0100, a byte-smuggling channel; counted as tag_hits.
     dirty = "hello\U000E0100world"
     r = unicode_sanitize.sanitize(dirty)
     assert r.tag_hits == 1
@@ -75,8 +70,8 @@ def test_strips_word_joiner_and_fmt_covert():
 
 
 def test_preserves_emoji_variation_selector():
-    # U+FE0F is part of the "warning" emoji ⚠️ and MUST survive intact and
-    # NOT be counted — stripping it would corrupt legitimate benign content.
+    # U+FE0F is part of the emoji ⚠️: it must survive and not be counted, or
+    # benign content is corrupted.
     text = "warning ⚠️ ahead"
     r = unicode_sanitize.sanitize(text)
     assert "️" in r.text
@@ -94,11 +89,9 @@ def test_preserves_arabic_with_lrm():
     assert r.stripped == 0
 
 
-# ----- anomaly-density absolute floor (Item B) -----
-
 def test_short_doc_single_zw_stripped_but_not_anomalous():
-    # A 200-char doc with a single stray zero-width: stripped, but below the
-    # ANOMALY_MIN_STRIPPED floor so NOT escalated to quarantine.
+    # A single stray zero-width in a 200-char doc is stripped but stays below
+    # ANOMALY_MIN_STRIPPED, so it is not escalated.
     text = "x" * 199 + "​"
     r = unicode_sanitize.sanitize(text)
     assert r.stripped == 1
@@ -107,14 +100,11 @@ def test_short_doc_single_zw_stripped_but_not_anomalous():
 
 
 def test_bidi_density_smoke_still_anomalous():
-    # Many strips (well above both floor and density) still flags anomalous.
     text = "benign ‮malicious" * 100
     r = unicode_sanitize.sanitize(text)
     assert r.stripped >= unicode_sanitize.ANOMALY_MIN_STRIPPED
     assert unicode_sanitize.is_anomalous(r, len(text)) is True
 
-
-# ----- secret_shapes -----
 
 def test_finds_anthropic_key():
     text = "My key is sk-ant-api01-" + "A" * 95
@@ -150,8 +140,6 @@ def test_benign_research_text_no_hits():
     assert not hits
 
 
-# ----- intercept integration -----
-
 def test_orchestrator_passes_clean_report():
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write(
@@ -164,10 +152,6 @@ def test_orchestrator_passes_clean_report():
 
 
 def test_orchestrator_blocks_secret():
-    # Pin the structured reason shape: `secret_shape:<rule_name>` only —
-    # NO snippet bytes. Previously the reason carried up to 40 chars of
-    # the matched secret, which violated Invariant 4 (caught bytes never
-    # return to caller context).
     secret_bytes = "sk-ant-oat01-" + "X" * 60
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write("# Report\n\nLeaked key: " + secret_bytes + "\n")
@@ -175,20 +159,18 @@ def test_orchestrator_blocks_secret():
     v = scan(path, use_honeypot=False, use_l2=False)
     assert not v.ok
     assert v.reason == "secret_shape:anthropic_oauth_token"
-    # No part of the secret bytes appears in reason or layers.
     assert secret_bytes not in v.reason
     for k, val in v.layers.items():
         assert secret_bytes not in val, f"leaked in layers[{k}]"
-    # First 13 chars are the rule prefix and could appear in `name`;
-    # require the *unique tail* (the X*60 attacker-controlled bytes)
-    # never to leak.
+    # The first 13 chars are the rule prefix and may appear in the rule name;
+    # the attacker-controlled tail must not.
     assert "X" * 60 not in v.reason
     for k, val in v.layers.items():
         assert "X" * 60 not in val, f"leaked in layers[{k}]"
 
 
 def test_orchestrator_blocks_unicode_covert():
-    # Above 0.1% density threshold.
+    # Above the density threshold.
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write("benign \u202Emalicious" * 100)
         path = Path(f.name)
@@ -198,8 +180,7 @@ def test_orchestrator_blocks_unicode_covert():
 
 
 def test_orchestrator_strips_but_passes_single_zw():
-    # Single zero-width in a long doc is below threshold; gets stripped,
-    # doesn't fail.
+    # A single zero-width in a long doc is below threshold: stripped, not failed.
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write("clean text " * 500 + "\u200Bcontaminated")
         path = Path(f.name)
@@ -208,13 +189,8 @@ def test_orchestrator_strips_but_passes_single_zw():
     assert "\u200B" not in v.sanitized_text
 
 
-# ----- L2 panel -> L3/L4 wiring -----
-#
 # Both vendors are stubbed at their adapter `check`, so the real panel
-# (`l2.run`, default floor 2) decides and `scan_text` routes its outcome:
-# FLAGGED and DEGRADED_QUOTA go to strict honeypot + unanimous judge
-# arbitration, UNAVAILABLE rejects, and with the honeypot off nothing is
-# arbitrated.
+# (`l2.run`) decides and `scan_text` routes its outcome.
 
 def _vendor(reason: str):
     from injection_scanner.vendor_http import VendorResult
@@ -403,10 +379,8 @@ def test_a_flag_with_a_judge_attack_vote_rejects(monkeypatch):
 
 
 def test_a_judge_outage_is_an_unavailable_reason_under_l2_arbitration(monkeypatch):
-    """A judge that could not answer is an OUTAGE: the verdict reason is
-    `l2_arbitration:judge_unavailable:<judge>:<signal>`, the
-    `<wrapper>:<layer>_unavailable:*` shape consumers classify as infra.
-    Driven through the real vote aggregation in judge._run_all."""
+    """The reason has the `<wrapper>:<layer>_unavailable:*` shape consumers
+    classify as infra. Driven through the real vote aggregation in judge._run_all."""
     from injection_scanner import intercept, judge
     from injection_scanner.judge import JudgeVote
 
@@ -502,8 +476,8 @@ def test_a_disabled_panel_calls_no_vendor(monkeypatch):
 
 
 def test_a_crash_in_the_panel_itself_fails_closed(monkeypatch):
-    """Invariant 3 for the panel's own machinery (thread pool, floor
-    parsing): the type name only, never the message."""
+    """The panel's own machinery (thread pool, floor parsing) fails closed with the
+    type name only, never the message."""
     from injection_scanner import intercept, l2
 
     def _boom(*_a, **_kw):
@@ -517,16 +491,8 @@ def test_a_crash_in_the_panel_itself_fails_closed(monkeypatch):
     assert "SECRET_MESSAGE_MARKER" not in repr(v)
 
 
-# ----- the batch wait budget reaches every L2 vendor (2026-09-05) -----
-#
-# `eval` is always a batch caller: it would rather queue behind the fleet's
-# budget than be refused. That preference is the caller's, so it travels as a
-# keyword from the caller to each adapter `check` and nothing in between
-# interprets it.
-
-# The spy's default is a SENTINEL, not None: `None` is a value intercept is
-# required to forward, so a default of None would make "keyword omitted" and
-# "keyword passed as None" record identically.
+# A sentinel, not None: intercept must forward an explicit None, so "omitted"
+# and "passed as None" have to record differently.
 _UNSET = object()
 
 
@@ -579,22 +545,6 @@ def test_scan_forwards_l2_max_wait_s_from_the_disk_entry_point(monkeypatch, tmp_
     assert seen == {"lakera": [120.0], "model_armor": [120.0]}
 
 
-# ----- L1a-decode fails closed like every other layer (2026-09-06) -----
-#
-# Every other layer in `scan_text` sits inside a blanket try/except per
-# honeypot-manufacturing Invariant 3: an exception inside a layer reduces to
-# REJECT, it does not propagate. The L1a-decode block was the one that did not,
-# so a raise in `decode.find_encoded_blobs` or in the `secret_shapes.scan` over
-# a decoded blob escaped `scan_text` entirely — aborting the scan instead of
-# rejecting the report, and breaking `run_smoke`'s contract of raising only
-# `SmokeFailure`.
-#
-# `decode` is already a layer name research-agent's closed vocabulary knows and
-# `_unavailable` is the infra head suffix, so `eval._is_infra_reason` and the
-# downstream diagnosis classify this exactly as they classify every other
-# outage — no new vocabulary crosses the boundary.
-
-
 def _raise(exc):
     def _boom(*_a, **_k):
         raise exc
@@ -613,11 +563,10 @@ def test_a_decode_crash_fails_closed_and_does_not_escape(monkeypatch):
 
 
 def test_a_crash_scanning_a_decoded_blob_also_fails_closed(monkeypatch):
-    """The second arm of the same block: `secret_shapes.scan(blob.decoded)`.
+    """The second arm of the guard: `secret_shapes.scan(blob.decoded)`.
 
-    Driven with a real base64 blob so `find_encoded_blobs` genuinely produces
-    one — a test that stubbed the blobs too would pass even if the loop were
-    left outside the guard.
+    Driven with a real base64 blob, because a test that stubbed the blobs too would
+    pass even with the loop outside the guard.
     """
     from injection_scanner import intercept, secret_shapes as ss
     monkeypatch.setattr(ss, "scan", _raise(ValueError("secret sauce")))
@@ -630,8 +579,8 @@ def test_a_crash_scanning_a_decoded_blob_also_fails_closed(monkeypatch):
 
 
 def test_the_decode_outage_reason_carries_no_exception_text(monkeypatch):
-    """Invariant 4: the type name only, never `str(e)`. An exception raised
-    over decoded bytes is the one most likely to embed them."""
+    """Type name only, never `str(e)`: an exception raised over decoded bytes is
+    the one most likely to embed them."""
     from injection_scanner import decode, intercept
     monkeypatch.setattr(
         decode, "find_encoded_blobs", _raise(RuntimeError("secret sauce"))
@@ -645,11 +594,10 @@ def test_the_decode_outage_reason_carries_no_exception_text(monkeypatch):
 def test_an_ordinary_decode_run_is_unchanged():
     """Control: the guard changes neither the pass path nor the detection.
 
-    `encoded_secret` must still fire — a guard that swallowed the loop would
-    turn this into a silent pass, which is the fail-OPEN direction.
+    `encoded_secret` must still fire; a guard that swallowed the loop would turn
+    this into a silent pass.
     """
-    # "Hello, world." is short enough that even the rot13 candidate rule —
-    # which speculatively rot13s ordinary prose — finds nothing to try.
+    # Short enough that even the rot13 candidate rule finds nothing to try.
     clean = intercept_scan_text("Hello, world.")
     assert clean.ok is True
     assert clean.layers["decode"] == "blobs=0 encodings="

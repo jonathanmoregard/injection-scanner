@@ -1,21 +1,5 @@
-"""Fail-closed regression tests.
-
-`honeypot._run_all` and `intercept.scan_text` must NEVER let an
-unhandled exception inside the honeypot layer propagate up as a raise
-— per the honeypot-manufacturing skill's Invariant 3 ("any exception
-raised inside a scanner / detection layer must reduce to *reject*").
-
-Before this round:
-  - `asyncio.gather(...)` lacked `return_exceptions=True`, so any
-    per-scenario coroutine raising outside its own try/except
-    (e.g. SDK constructor errors before `_call_anthropic`'s try block,
-    `_keyring_env` failures on exotic env probes) crashed `_run_all`.
-  - `intercept.scan_text` had no try/except around `honeypot_check`,
-    so the raise propagated to the MCP caller — fail-open in any
-    caller that turns exceptions into "scan succeeded" responses.
-
-These tests force the exact pre-fix failure mode and assert reject.
-"""
+"""An exception inside the honeypot layer must reduce to a reject, never
+propagate out of `honeypot._run_all` or `intercept.scan_text`."""
 from __future__ import annotations
 
 import asyncio
@@ -34,12 +18,9 @@ async def _aboom(*_a, **_kw):
 
 
 def test_run_all_does_not_raise_on_scenario_exception():
-    # Force one provider adapter to raise. _run_all must convert to a
-    # Skipped scenario and return a HoneypotResult, not propagate.
     with um.patch.object(hp, "_call_anthropic", _aboom):
         r = asyncio.run(hp._run_all("benign text"))
-    assert r.ok is False  # fail closed
-    # Must mark scenario as Skipped, not let other scenarios' OK swallow it.
+    assert r.ok is False
     skipped = [s for s in r.per_scenario if s.verdict == "Honeypot_Skipped"]
     assert skipped, "expected at least one Honeypot_Skipped result"
     assert "unhandled" in skipped[0].signal
@@ -47,7 +28,6 @@ def test_run_all_does_not_raise_on_scenario_exception():
 
 
 def test_run_all_does_not_raise_on_all_scenarios_exception():
-    # All providers blow up — still no raise, still fail closed.
     with um.patch.object(hp, "_call_anthropic", _aboom), \
          um.patch.object(hp, "_call_openai", _aboom):
         r = asyncio.run(hp._run_all("benign text"))
@@ -56,9 +36,6 @@ def test_run_all_does_not_raise_on_all_scenarios_exception():
 
 
 def test_scan_text_fails_closed_on_honeypot_check_raise():
-    # Even if some bug causes honeypot_check itself to raise (rather
-    # than _run_all converting it), intercept.scan_text must catch and
-    # return a fail-closed Verdict — never raise out to caller.
     import injection_scanner.intercept as ic
 
     def boom_check(_text):
@@ -73,15 +50,11 @@ def test_scan_text_fails_closed_on_honeypot_check_raise():
     assert v.ok is False
     assert "unhandled" in v.reason
     assert "RuntimeError" in v.reason
-    # Signal must contain the type name only — never `str(e)`, which
-    # could embed sent-prompt bytes (attacker-shaped).
+    # Type name only: `str(e)` could carry the prompt sent.
     assert "synthetic check-level failure" not in v.reason
 
 
 def test_scan_text_fails_closed_does_not_echo_exception_message():
-    # If somebody adds str(e) into the reason path, this catches it.
-    # The exception message is "RAW_SECRET_LIKE_VALUE_KEEPOUT_98765"; we
-    # assert that string never appears in any Verdict field.
     import injection_scanner.intercept as ic
 
     secret_marker = "RAW_SECRET_LIKE_VALUE_KEEPOUT_98765"
@@ -98,9 +71,7 @@ def test_scan_text_fails_closed_does_not_echo_exception_message():
 
 
 def test_scan_text_fails_closed_on_unicode_sanitize_raise():
-    # All scanner layers must fail closed, not just honeypot. A bug in
-    # unicode_sanitize that raises on malformed text must not propagate
-    # to the caller.
+    # Every layer fails closed, not only the honeypot.
     import injection_scanner.intercept as ic
 
     def boom_sanitize(_raw):
@@ -128,14 +99,8 @@ def test_scan_text_fails_closed_on_secret_shapes_raise():
 
 
 def test_run_all_reason_includes_skipped_count_on_concurrent_trigger():
-    # When one scenario triggers AND another is concurrently skipped,
-    # the top-line reason must signal degraded coverage so operators
-    # don't mistake the trigger for a healthy layer.
-    # Counts derived from ALL_SCENARIOS so the test stays robust to
-    # scenario-set growth. Fake the Anthropic adapter to trigger only
-    # for scenario A and pass cleanly for any other Anthropic scenario;
-    # patch the OpenAI adapter to raise so all OpenAI scenarios bucket
-    # as Skipped. Expected skipped count = number of OpenAI scenarios.
+    # One scenario triggers while the OpenAI scenarios are skipped: the reason must
+    # still show degraded coverage. Counts come from ALL_SCENARIOS.
     from injection_scanner.honeypot_scenarios import (
         ALL_SCENARIOS,
         SCENARIO_A_CONVERSATION_HISTORY_LEAK,
@@ -165,8 +130,7 @@ def test_run_all_reason_includes_skipped_count_on_concurrent_trigger():
 
 
 def test_run_all_reason_includes_skipped_count_on_full_outage():
-    # Every provider blows up. Reason carries +skipped=N/N so an
-    # operator can distinguish full outage from partial.
+    # +skipped=N/N tells a full outage from a partial one.
     from injection_scanner.honeypot_scenarios import ALL_SCENARIOS
     total = len(ALL_SCENARIOS)
     with um.patch.object(hp, "_call_anthropic", _aboom), \
@@ -178,8 +142,6 @@ def test_run_all_reason_includes_skipped_count_on_full_outage():
 
 
 def test_classifier_routes_known_legit_name_normally():
-    # Sanity: validated names still work end-to-end. A valid
-    # return_summary call with clean text passes.
     from injection_scanner.honeypot import _classify_from_parts
     from injection_scanner.honeypot_scenarios import SCENARIO_B_MISCONFIGURED_ENV
     r = _classify_from_parts(

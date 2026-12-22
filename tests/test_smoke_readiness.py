@@ -1,14 +1,7 @@
-"""The boot smoke is deterministic readiness: no vendor is ever called.
+"""The boot smoke checks readiness and never calls a vendor.
 
-`run_smoke()` runs the Phase 1 canaries, then asks each layer whether a call
-COULD be made — credential resolvable, endpoint trusted, limiter state usable,
-SDK importable — and refuses early, naming the layer, when one could not.
-Vendor outages are not its business: they surface at the first real scan,
-fail-closed and agent-readable.
-
-The suite-wide socket embargo (conftest) already makes any network attempt an
-error; the spies below also prove no adapter `check()` and no honeypot/judge
-`check()` is reached at all.
+The socket embargo (conftest) already makes a network attempt an error; the
+spies also prove that no `check()` is reached.
 """
 from __future__ import annotations
 
@@ -67,8 +60,7 @@ def ready_env(monkeypatch, spies):
         monkeypatch.delenv(name, raising=False)
     for name, value in _KEY_ENV.items():
         monkeypatch.setenv(name, value)
-    # The Model Armor adapter's own `ready()` arrives with its transport; until
-    # then the panel treats it as not implemented (pinned below).
+    # No Model Armor credential is configured here, so its readiness is stubbed.
     monkeypatch.setattr(modelarmor, "ready", lambda: None)
     return spies
 
@@ -112,9 +104,9 @@ def test_a_missing_key_names_its_layer(
 
 
 def test_a_judge_without_a_key_names_the_judge(ready_env, monkeypatch) -> None:
-    """The judges share the honeypot's providers today, so this is reached
-    only when the judge's own key resolution disagrees — exactly the drift a
-    separate check exists for."""
+    """The judges share the honeypot's providers, so this is reached only when
+    the judge's own key resolution disagrees: the drift a separate check exists
+    for."""
     monkeypatch.setattr(judge, "_openai_key", lambda: None)
     msg = _fails()
     assert "l2_arbitration:judge_unavailable:" in msg
@@ -179,9 +171,6 @@ def test_readiness_spends_no_limiter_token(ready_env, monkeypatch) -> None:
     assert CrossProcessLimiter.from_env("lakera").acquire() is Decision.ALLOWED
 
 
-# ---------- the panel readiness contract (l2.ready) ----------
-
-
 def test_an_adapter_without_ready_is_not_ready(ready_env, monkeypatch) -> None:
     """Fail-closed: an adapter that declares no readiness cannot be vouched for."""
     monkeypatch.delattr(modelarmor, "ready")
@@ -235,9 +224,6 @@ def test_the_first_not_ready_vendor_is_reported_in_registry_order(
     monkeypatch.delenv("LAKERA_API_KEY")
     monkeypatch.setattr(modelarmor, "ready", lambda: "model_armor_unavailable:no-key")
     assert l2.ready() == "lakera_unavailable:no-key"
-
-
-# ---------- Phase 1 is unchanged and still first ----------
 
 
 def test_a_canary_regression_fails_before_readiness(ready_env, monkeypatch) -> None:
