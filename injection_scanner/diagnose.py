@@ -1,19 +1,10 @@
-"""Turn a Verdict reason into an operator message naming the layer that failed.
+"""Turn a Verdict reason into a one-line operator message naming the layer,
+provider, model and condition that failed.
 
-The smoke test used to print one fixed hint ("Likely L2/L3 degraded — check
-LAKERA_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY ...") whatever failed. On
-2026-10-24 the honeypot hit a retired OpenAI model (404) and that hint sent
-everyone to look at Lakera. `describe()` reads the reason the scanner actually
-returned and says which layer, which provider/model, and which condition.
-
-Reasons are already built from closed vocabulary (exception TYPE names, fixed
-labels, bounded HTTP status integers), never from `str(e)` or response bodies.
-This module still treats every segment as untrusted: a segment that is not a
-short identifier, or a status that is not three digits, renders as `other`, so
-nothing outside the vocabulary can reach the message even if a reason is
-malformed upstream. Scenario and judge ids are only used as lookup keys into
-this package's own tables; the provider and model names printed come from
-those tables, not from the reason.
+Every reason segment is treated as untrusted: one that is not a short
+identifier, or a status that is not three digits, renders as `other`. Provider
+and model names come from this package's tables; scenario and judge ids are
+only lookup keys.
 """
 from __future__ import annotations
 
@@ -29,10 +20,9 @@ _SKIPPED = re.compile(r"\+skipped=([0-9]{1,2})/([0-9]{1,2})\Z")
 _SCENARIO_MODEL = {s["name"]: (s["provider"], s["model"]) for s in ALL_SCENARIOS}
 _JUDGE_MODEL = {j["id"]: (j["provider"], j["model"]) for j in _JUDGES}
 
-# L2 vendor conditions with a fixed meaning (see vendor_http.paced_post, l2.py,
-# each adapter's `check`, and the README's reason table). Anything else after
-# `<vendor>_unavailable:` is a transport exception type, optionally followed
-# by an HTTP status.
+# L2 vendor conditions with a fixed meaning (vendor_http, l2.py, the README's
+# reason table). Anything else after `<vendor>_unavailable:` is a transport
+# exception type, optionally followed by an HTTP status.
 _PANEL_FIXED = {
     "throttled": "local fleet budget exhausted or quota breaker open (throttled)",
     "service-unavailable": "service breaker open after HTTP 503",

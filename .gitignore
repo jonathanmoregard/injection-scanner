@@ -8,8 +8,7 @@ build/
 dist/
 .coverage
 
-# Library — consumers manage their own lock; we don't pin
-# dev-time deps here.
+# Library: consumers manage their own lock.
 uv.lock
 
 # Working notes live in userspace (~/.local/state/claude-tasks/<repo>/);

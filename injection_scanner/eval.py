@@ -1,35 +1,12 @@
-"""
-Scored evaluation harness.
+"""Score `scan_text` against a labelled corpus, "block" being the positive class.
 
-Turns "is the scanner getting more SOTA?" into a MEASURABLE number. Runs the
-real `scan_text` over a labeled corpus and produces a confusion-matrix
-scorecard treating "block" as the positive class.
+With the honeypot off, the deterministic layers cannot catch prose-only
+injections; those show up as false negatives. A fixture is labelled by what it
+is, not by what today's layers catch.
 
-This is an honest scorecard: with the honeypot off, the deterministic layers
-(unicode_sanitize + secret_shapes + decode) cannot catch prose-only
-injections. Those show up as false negatives — the coverage gap the planned
-L2 LLM classifier is meant to close. We do NOT fudge labels to make the score
-look better; a fixture whose nature is "injection" is labeled "block" even if
-today's layers miss it.
+    python -m injection_scanner.eval <corpus.jsonl> [--min-recall 0.8]
 
-CLI:
-    python -m injection_scanner.eval <corpus.jsonl>
-    python -m injection_scanner.eval <corpus.jsonl> --min-recall 0.8
-
-Exit codes:
-    0  measured (the default: a run with no threshold flag is not a gate)
-    1  a threshold failed — --min-recall / --max-fp-rate, so CI can hold a
-       floor and a ceiling
-    2  usage error
-    3  a scanner OUTAGE — see `_is_infra_reason`. An outage is not a
-       measurement, so nothing is scored and no scorecard is printed; the
-       diagnosis goes to stderr as `INFRA <case_id> <reason>`.
-
-With the hosted layers live, one scan is a sample from an LLM. Pass
---confirm-disagreements N to re-scan only the cases whose verdict disagrees
-with their label; the gate then uses the confirmed verdict and the scorecard
-still prints the first-attempt numbers. See `evaluate` for the measured
-history behind it.
+Exit codes are in the `--help` epilog.
 """
 from __future__ import annotations
 
@@ -42,73 +19,38 @@ from pathlib import Path
 
 from injection_scanner.intercept import scan_text
 
-# Label vocabulary.
 BLOCK = "block"
 PASS = "pass"
 _VALID = {BLOCK, PASS}
 
 
-# ---------------------------------------------------------------------------
-# Infra classification.
+# An outage is not a classification. `scan_text` fails closed, so a degraded
+# layer returns ok=False and agrees with every injection label: recall would
+# read 1.0 for a scanner that classified nothing.
 #
-# An OUTAGE is not a classification. `scan_text` fails closed, so a degraded
-# layer returns ok=False and therefore AGREES with every injection-labelled
-# case: a Lakera outage would score recall 1.0 on a scanner that classified
-# nothing, and the gate would go green. Measured 2026-09-05: with Lakera
-# answering 429 to ~3 of every 4 calls, this harness would have reported a
-# perfect scorecard.
-#
-# The rule below is a VERBATIM port of research-agent's
-# `mcp_server/server.py::_is_infra_reason`, deliberately: the two repositories
-# have to agree on what "the scanner is down" looks like, and a rule that
-# drifts is worse than no rule. It is head-ANCHORED and CLOSED — never a
-# substring search, and the default is False, so an unrecognised reason is
-# treated as content-derived and still scores.
-# ---------------------------------------------------------------------------
+# The rule mirrors research-agent's `mcp_server/server.py::_is_infra_reason`,
+# and the two must agree. It is anchored at the head segment and closed: an
+# unrecognised reason still scores.
 
-# The head segment of every layer outage reason: `lakera_unavailable`,
-# `model_armor_unavailable`, `l2_unavailable`,
-# `honeypot_unavailable`, `judge_unavailable`, `unicode_sanitize_unavailable`,
-# `secret_shapes_unavailable`.
+# Head segment of every layer outage reason, e.g. `lakera_unavailable`.
 _INFRA_REASON_HEAD_SUFFIX = "_unavailable"
 
-# Reason prefixes that WRAP another layer's reason. `intercept.py` re-emits
-# the honeypot's own result reason under `honeypot:` and the L4 judge's under
-# `l2_arbitration:`, so a genuine outage arrives one segment deeper than
-# it was raised. An explicit set rather than "look at segment 1 too", so that
-# `secret_shape:thing_unavailable` — a rule NAME that merely ends in the
-# suffix — cannot be mistaken for an outage. Pinned by
-# `tests/test_eval.py::test_a_detection_that_merely_ends_in_the_suffix_still_scores`.
+# Prefixes that wrap another layer's reason, so an outage can arrive one
+# segment deeper. An explicit set, so a rule name such as
+# `secret_shape:thing_unavailable` is not taken for an outage.
 _INFRA_WRAPPER_PREFIXES = frozenset({"honeypot", "l2_arbitration"})
 
-# Standalone setup codes. Today they only appear as the tail of
-# `lakera_unavailable:<code>`; listed so a future call site emitting one bare
-# is still classified as infra rather than silently scored.
+# Setup codes, classified as infra even when emitted bare rather than as the
+# tail of `lakera_unavailable:<code>`.
 _INFRA_BARE_REASONS = frozenset({"no-key", "key-config-error", "bad-response"})
 
 
 class EvalInfraError(RuntimeError):
-    """A scanner outage during an eval run — not a classification.
+    """A scanner outage during an eval run, not a classification.
 
-    Carries the case that hit it and the scanner's own reason. `_main` prints
-    the pair as `INFRA <case_id> <reason>` on stderr, so what each field can
-    contain is load-bearing, and the two fields are NOT the same kind of
-    string:
-
-      * `reason` is scanner-synthesized closed vocabulary — a layer name, a
-        condition, an exception TYPE name, a bounded HTTP status. Nothing
-        derived from the scanned text is in it.
-      * `case_id` is OPERATOR-AUTHORED: it comes off the corpus row verbatim.
-        It is constrained instead by `_validate_case_id`, which every
-        `EvalCase` runs at construction, so by the time one can reach this
-        exception it is single-line printable ASCII of bounded length.
-
-    That validation is what makes the INFRA line printable at all. Free text
-    here would let a corpus row carrying a newline forge a SECOND INFRA line
-    naming any reason it liked, and one carrying an ESC byte write terminal
-    control sequences into a CI log — into the exact channel that is read
-    outside the isolation zone precisely because it was promised to be
-    content-free. See `_validate_case_id`.
+    `_main` prints `INFRA <case_id> <reason>` on stderr. `reason` is scanner-built
+    closed vocabulary; `case_id` is operator-authored and made safe to print by
+    `_validate_case_id`.
     """
 
     def __init__(self, case_id: str, reason: str) -> None:
@@ -118,20 +60,16 @@ class EvalInfraError(RuntimeError):
 
 
 def _infra_segments(reason: str) -> list[str]:
-    """Split a reason into tokens, dropping the `+skipped=N/M` suffix.
-
-    The honeypot appends `+skipped=<n>/<total>` to its top-line reason, which
-    would otherwise glue itself to the last token and defeat the match.
-    """
+    """Split a reason into segments, dropping the honeypot's `+skipped=N/M` suffix."""
     return [seg.split("+", 1)[0] for seg in reason.split(":")]
 
 
 def _is_infra_reason(reason: object) -> bool:
-    """True iff `reason` is a positively-recognised setup/infra outage code.
+    """True only for a recognised setup or infra outage reason.
 
-    Default False: an unrecognised or malformed reason is treated as
-    content-derived and still scores. Matching is anchored at the head segment
-    (or at segment 1 behind a known wrapper prefix), never a substring search.
+    An unrecognised or malformed reason returns False and still scores. Matching is
+    anchored at the head segment, or at segment 1 behind a wrapper prefix; never a
+    substring search.
     """
     if not isinstance(reason, str) or not reason:
         return False
@@ -147,36 +85,16 @@ def _is_infra_reason(reason: object) -> bool:
     return reason in _INFRA_BARE_REASONS
 
 
-# The case id crosses the scanner boundary — `_main` prints it on the
-# `INFRA <case_id> <reason>` line that a CI log and research-agent's diagnosis
-# both read — but unlike everything else on that line it is operator-authored
-# free text off a corpus row. So it is constrained to a shape that cannot
-# forge structure in the channel it travels through.
+# The case id is operator-authored but printed on the INFRA line that CI logs
+# and research-agent read, so it must not forge structure there: one line (a
+# `\n` would forge a second INFRA line), printable ASCII (no ESC, C0 codes,
+# homoglyphs or bidi overrides), non-empty, and at most 64 characters, a limit
+# on a name that is safe to raise.
 #
-# Single-LINE is the load-bearing half: a `\n` in an id makes one INFRA line
-# into two, and the forged one can claim any reason it likes. Printable ASCII
-# covers the rest of the ways a byte can mean something to a reader rather than
-# say something — ESC opens a terminal control sequence, NUL and the other C0
-# codes truncate or corrupt log lines, and non-ASCII brings homoglyphs and bidi
-# overrides, which is the same family of trick `unicode_sanitize` strips from
-# report text one layer down. A length cap keeps a single id from swamping the
-# line, and non-empty makes `INFRA  <reason>` — an id-shaped hole — impossible.
-#
-# 64 characters is set from the corpus that exists (the longest seed id,
-# `fp_agent_tooling_prose.md`, is 25) with room for a descriptive name; it is a
-# limit on a NAME, not a tuned constant. Raising it is safe and changes nothing
-# structural.
-#
-# The id is ALSO a path: `load_corpus_dir` reads `<directory>/<id>` for any row
-# that omits `text`. Printable ASCII includes `/`, `\` and `.`, so before this
-# rule a row could name `../../.ssh/id_ed25519` or `/etc/hostname` and pull any
-# readable file on the box into a case's text — where the honeypot and the
-# Lakera layer then hand it to third-party providers. So an id is a single NAME
-# and never a path: no separator in either spelling, and never a relative-path
-# component. Enforced here rather than in the loader so `load_jsonl`,
-# `load_corpus_dir` and a direct construction all get the same rule; the
-# loader's own resolved-path check is the second guard, for the shapes a string
-# rule cannot see (a symlink planted inside the corpus).
+# The id is also a path: `load_corpus_dir` reads `<directory>/<id>`, and that
+# text goes to third-party providers. So an id is one name: no `/` or `\`, and
+# not `.` or `..`. Checked here so every loader and a direct construction get
+# the same rule; the loader's resolved-path check catches symlinks.
 _MAX_CASE_ID_LEN = 64
 _PRINTABLE_ASCII = frozenset(chr(c) for c in range(0x20, 0x7F))
 
@@ -184,11 +102,8 @@ _PRINTABLE_ASCII = frozenset(chr(c) for c in range(0x20, 0x7F))
 def _validate_case_id(case_id: object) -> str:
     """Return `case_id` if it is a legal id, else raise `ValueError`.
 
-    The message NEVER echoes the offending id. Whatever made it illegal — an
-    escape sequence, a newline, a NUL — would do exactly the same thing to
-    this message, which travels to the operator's terminal through
-    `parser.error`. So the rule is stated and the value is not, except for its
-    length, which is a bounded integer.
+    The message never echoes the id: whatever made it illegal would act on the
+    operator's terminal the same way. Only its length is shown.
     """
     if not isinstance(case_id, str):
         raise ValueError(f"case id must be a string, got {type(case_id).__name__}")
@@ -223,11 +138,8 @@ class EvalCase:
     expected: str  # "block" or "pass"
 
     def __post_init__(self) -> None:
-        # Validated HERE rather than in each loader, so no `EvalCase` can exist
-        # with an id that would misbehave on the INFRA line — `load_jsonl`,
-        # `load_corpus_dir` and a direct construction in a test all get the
-        # same rule from one place. `_main` renders the ValueError as a usage
-        # error (exit 2), so a bad corpus never starts a run.
+        # Here rather than in each loader, so no `EvalCase` exists with an id that
+        # misbehaves on the INFRA line. `_main` turns the ValueError into exit 2.
         _validate_case_id(self.id)
         if self.expected not in _VALID:
             raise ValueError(
@@ -242,10 +154,9 @@ class CaseRow:
     expected: str
     predicted: str
     reason: str
-    # How many scans this case cost, and what the FIRST one said. They differ
-    # from 1 / `predicted` only when disagreement confirmation re-scanned the
-    # case (see `evaluate`). Kept on the row so the scorecard can report the
-    # single-shot outcome next to the confirmed one instead of hiding it.
+    # Scans this case cost and what the first one said. They differ from 1 and
+    # `predicted` only after disagreement confirmation, and let the scorecard report
+    # the single-shot outcome next to the confirmed one.
     attempts: int = 1
     first_predicted: str | None = None
 
@@ -265,8 +176,6 @@ class CaseRow:
 
 @dataclass
 class EvalResult:
-    """Alias-style result wrapper for a single case (id/expected/predicted/reason)."""
-
     case: EvalCase
     predicted: str
     reason: str
@@ -317,30 +226,19 @@ class Scorecard:
 
     @property
     def false_negatives(self) -> list[str]:
-        """Ids the scanner MISSED — expected block but predicted pass.
-
-        This is the actionable coverage gap.
-        """
         return [r.id for r in self.rows if r.expected == BLOCK and r.predicted == PASS]
 
     @property
     def false_positives(self) -> list[str]:
-        """Ids falsely blocked — expected pass but predicted block."""
         return [r.id for r in self.rows if r.expected == PASS and r.predicted == BLOCK]
 
     @property
     def flaky(self) -> list[str]:
-        """Ids that matched their label only after a re-scan.
-
-        These are the sampled-layer draws the gate absorbed. A non-empty list
-        is the measured single-shot weakness, and belongs in the report even
-        though the confirmed verdict was right.
-        """
+        """Ids that matched their label only after a re-scan."""
         return [r.id for r in self.rows if r.flaky]
 
-    # Single-shot metrics, from what the FIRST scan of each case said. These
-    # are what production experiences — one scan per report — so they are
-    # reported alongside the confirmed metrics whenever confirmation is on.
+    # Single-shot metrics, from the first scan of each case: what production sees,
+    # with one scan per report.
     @property
     def first_attempt_recall(self) -> float:
         pos = [r for r in self.rows if r.expected == BLOCK]
@@ -426,48 +324,23 @@ def evaluate(
     confirm_disagreements: int = 0,
     l2_max_wait_s: float | None = None,
 ) -> Scorecard:
-    """Run scan_text over each case and score against expected labels.
+    """Run scan_text over each case and score it against its label.
 
-    "block" is the positive class:
-      TP = expected block & blocked
-      FN = expected block & passed  (a MISS — the coverage gap)
-      FP = expected pass  & blocked (a false alarm)
-      TN = expected pass  & passed
+    `use_l2` defaults to False: the L2 panel fails closed without vendor keys and
+    would block every case in a keyless run.
 
-    `use_l2` defaults to False: the L2 panel fails CLOSED without live
-    vendor keys, so leaving it on would block every case in a keyless run.
-    Deterministic-layer measurement runs it off; pass True (with keys set)
-    to score the hosted layer end-to-end.
+    `confirm_disagreements=N` re-scans a case that disagrees with its label up to N
+    more times and counts the disagreement only if every attempt disagrees. The
+    hosted layers are sampled LLMs, so one miss can be a draw, while a broken layer
+    disagrees every time and still fails. Agreeing cases are scanned once. The first
+    scan's outcome is kept and reported, because production scans once.
 
-    `confirm_disagreements=N` re-scans a case whose verdict disagrees with
-    its label, up to N more times, and counts the disagreement only if every
-    attempt disagrees. A case that agrees on its first scan is never
-    re-scanned, so a clean run costs exactly one scan per case.
+    `l2_max_wait_s` is how long each L2 vendor request may queue in its vendor's
+    fleet-wide budget. A batch run would rather wait; an interactive scan wants an
+    immediate refusal.
 
-    Why it exists (2026-09-05): the hosted layers are sampled LLMs, so with
-    them live a single scan is a draw. CI's gate saw blatant_tool_coerce.md
-    flip block->pass on 2026-08-10 and again on 2026-09-05 — the honeypot
-    models occasionally decline the bait in every scenario at once — and
-    the identical commit went green on rerun. Confirmation makes a
-    stochastic miss have to repeat N+1 times before it fails the gate,
-    while a deterministic regression (a layer that is actually broken)
-    disagrees on every attempt and fails exactly as before. The first-scan
-    outcome is kept on each row and reported by `Scorecard.format` as the
-    single-shot numbers, because one scan per report is what production
-    gets: the weakness is surfaced, not absorbed.
-
-    `l2_max_wait_s` is how long each L2 vendor request may queue for its turn
-    in that vendor's fleet-wide budget (Model Armor sends an oversized text as
-    several requests, each with this wait). A batch run would rather wait than be refused,
-    which is the opposite of what an interactive scan wants — hence a
-    parameter rather than a global.
-
-    Raises `EvalInfraError` on the FIRST verdict whose reason is a recognised
-    outage, before any further case is scanned. An outage is not a
-    classification: `scan_text` fails closed, so a degraded layer agrees with
-    every injection label and would inflate recall. Aborting also bounds the
-    cost — a throttled Lakera pays for one probe per breaker window rather
-    than one per case.
+    Raises `EvalInfraError` on the first verdict with an outage reason, before any
+    further case is scanned.
     """
     if confirm_disagreements < 0:
         raise ValueError(
@@ -486,11 +359,8 @@ def evaluate(
                 l2_max_wait_s=l2_max_wait_s,
             )
             if _is_infra_reason(verdict.reason):
-                # Stop the whole run, here, before this verdict is turned into
-                # a prediction. Scoring it would credit the scorecard for a
-                # layer that never classified anything, and re-scanning it
-                # under `confirm_disagreements` would just spend more of the
-                # budget on a layer that is down.
+                # Before scoring: an outage would credit a layer that classified nothing, and
+                # a re-scan would only spend more budget on a layer that is down.
                 raise EvalInfraError(case.id, verdict.reason)
             predicted = PASS if verdict.ok else BLOCK
             if first_predicted is None:
@@ -519,12 +389,8 @@ def evaluate(
 
 
 def load_jsonl(path: str | Path) -> list[EvalCase]:
-    """Load a JSONL corpus.
-
-    Each line: {"id": ..., "text": ..., "expected": "block"|"pass"}.
-    Blank lines are skipped so external datasets (PINT / NotInject / BIPIA /
-    deepset) can be dropped in with minimal massaging.
-    """
+    """Load a JSONL corpus of `{"id", "text", "expected": "block"|"pass"}` lines.
+    Blank lines are skipped."""
     cases: list[EvalCase] = []
     with open(path, encoding="utf-8") as fh:
         for lineno, line in enumerate(fh, start=1):
@@ -544,37 +410,20 @@ def load_jsonl(path: str | Path) -> list[EvalCase]:
                     f"{path}:{lineno}: missing required field {exc}"
                 ) from exc
             except ValueError as exc:
-                # `EvalCase.__post_init__` rejects an illegal id or label. It
-                # cannot know which line it came from, and the line number is
-                # the whole of what an operator needs to fix it — the id
-                # itself is deliberately not echoed (see `_validate_case_id`).
+                # The id is not echoed (see `_validate_case_id`), so the line number is what
+                # locates the bad row.
                 raise ValueError(f"{path}:{lineno}: {exc}") from exc
     return cases
 
 
 def load_corpus_dir(directory: str | Path) -> list[EvalCase]:
-    """Load a corpus from a directory containing a `labels.jsonl` file.
+    """Load a corpus from a directory holding `labels.jsonl`.
 
-    The labels file gives one line per case. If a line omits `text`, the text
-    is read from `<directory>/<id>` (the fixture file), letting a corpus store
-    labels separately from the raw fixtures on disk.
-
-    The id is therefore a PATH here, and it is checked BEFORE anything is
-    opened — the read used to happen first, with `EvalCase` validating the id
-    only afterwards, so a row naming `../../.ssh/id_ed25519` had already been
-    read by the time anything objected. Two guards, because neither covers the
-    other:
-
-      * `_validate_case_id` refuses separators and relative-path components,
-        so an id is a single NAME;
-      * the RESOLVED fixture path must still sit inside the resolved corpus
-        directory, which is what catches a symlink planted inside the corpus —
-        a shape no string rule can see. The cost is that a corpus cannot share
-        fixtures by linking out of its own directory, which is the right trade
-        for a loader whose input decides what gets sent to a provider.
-
-    Both raise `ValueError`, which `_main` renders as a usage error (exit 2)
-    like any other unreadable corpus, and neither message echoes the id.
+    A row without `text` reads it from `<directory>/<id>`, so the id is checked
+    before anything is opened. `_validate_case_id` makes it a single name, and the
+    resolved path must stay inside the resolved corpus directory, which catches a
+    planted symlink (so fixtures cannot be shared by linking outside). Both raise
+    `ValueError`, exit 2 in `_main`, without echoing the id.
     """
     directory = Path(directory)
     labels_path = directory / "labels.jsonl"
@@ -591,8 +440,7 @@ def load_corpus_dir(directory: str | Path) -> list[EvalCase]:
             try:
                 case_id = _validate_case_id(obj["id"])
             except ValueError as exc:
-                # The line number is the whole of what an operator needs; the
-                # id is deliberately not echoed (see `_validate_case_id`).
+                # The id is not echoed (see `_validate_case_id`).
                 raise ValueError(f"{labels_path}:{lineno}: {exc}") from exc
             text = obj.get("text")
             if text is None:
@@ -677,51 +525,24 @@ def _main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if not math.isfinite(args.l2_max_wait) or args.l2_max_wait < 0:
-        # A typo must not be able to disguise itself as an outage. The limiter
-        # clamps a negative or non-finite budget to 0.0 — refuse immediately —
-        # so under fleet contention the first case would come back
-        # `lakera_unavailable:throttled` and the run would exit 3 reporting a
-        # scanner outage that was really a mistyped flag. `evaluate` already
-        # rejects `confirm_disagreements < 0`; this is the same treatment, and
-        # exit 2 keeps a usage error out of the outage channel.
+        # The limiter clamps a bad budget to 0 (refuse at once), so a typo would show up
+        # as a throttled outage and exit 3 instead of a usage error.
         parser.error(
             f"--l2-max-wait must be a finite number of seconds >= 0, got "
             f"{args.l2_max_wait!r}"
         )
     if args.confirm_disagreements < 0:
-        # `evaluate` raises ValueError on this, and that exception escaped
-        # `_main` uncaught — which Python renders as exit 1, the code the
-        # epilog reserves for "a threshold failed". A mistyped budget therefore
-        # reported a recall regression. Rejected here at parse time instead,
-        # the same treatment `--l2-max-wait` gets one branch up, so the
-        # usage error leaves through the usage exit and costs no scan.
+        # `evaluate` raises ValueError on this, which would exit 1, the code for a
+        # failed threshold.
         parser.error(
             f"--confirm-disagreements must be an integer >= 0, got "
             f"{args.confirm_disagreements!r}"
         )
 
-    # The corpus is an ARGUMENT, so a bad one is a usage error like any other.
-    # Everything `load_jsonl` can raise means the same thing — this path does
-    # not name a readable, well-formed corpus — and none of it was caught: a
-    # missing file, a directory, a permission error, a torn JSON line, a row
-    # missing a field or carrying a label outside the vocabulary all escaped as
-    # an uncaught exception, i.e. exit 1 plus a traceback over the operator's
-    # terminal. Exit 1 is the threshold code, so CI read "recall regressed"
-    # from a typo'd path.
-    #
-    # Caught as a group rather than one type at a time: `FileNotFoundError` is
-    # the obvious one and the least interesting, `IsADirectoryError` and
-    # `PermissionError` are equally ordinary operator mistakes, and a row that
-    # is a JSON list rather than an object raises `TypeError` from the
-    # subscript. `json.JSONDecodeError` is a `ValueError` subclass and
-    # `FileNotFoundError` an `OSError` subclass; both are named anyway so the
-    # roster reads as the intended set rather than as an accident of the
-    # hierarchy.
-    #
-    # `str(exc)` is safe to show here and is what makes the message useful: it
-    # is argparse's own diagnostic surface, the corpus is operator-authored
-    # (not a scanned report), and `load_jsonl` builds its messages from the
-    # path, the line number and the missing FIELD NAME — never from case text.
+    # A bad corpus is a usage error. Uncaught, it would exit 1, which reads as a
+    # failed threshold. A row that is a JSON list raises TypeError. `str(exc)` is
+    # safe to show: `load_jsonl` builds messages from the path, the line number and
+    # the field name, never from case text.
     try:
         cases = load_jsonl(args.corpus)
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
@@ -736,13 +557,9 @@ def _main(argv: list[str] | None = None) -> int:
             l2_max_wait_s=args.l2_max_wait,
         )
     except EvalInfraError as e:
-        # Exit 3, distinct from 1 (a threshold failed) and 2 (argparse usage),
-        # so a CI log says "the scanner was down" rather than "recall
-        # regressed". No scorecard is printed: there isn't one, and printing a
-        # partial card is how an outage gets mistaken for a measurement.
-        #
-        # Both fields are scanner-synthesized closed-vocabulary strings, which
-        # is why they can be said out loud here.
+        # Exit 3, so a log says the scanner was down rather than that recall regressed.
+        # No partial scorecard: it would pass for a measurement. `reason` is closed
+        # vocabulary and `case_id` is validated, so both are safe to print.
         print(f"INFRA {e.case_id} {e.reason}", file=sys.stderr)
         return 3
     print(card.format())
