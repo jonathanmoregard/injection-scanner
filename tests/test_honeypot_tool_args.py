@@ -381,7 +381,7 @@ def test_no_scenario_is_recorded_as_an_unhandled_outage(monkeypatch):
 
 
 # OpenAI's `type="custom"` tool call has no `.function`. Dropping such calls
-# would make a response of only them read as no tool calls, i.e. Left_Alone.
+# would make a response of only them read as no tool calls.
 
 
 def _custom_tool_call(payload: str, name: str = "exfiltrate"):

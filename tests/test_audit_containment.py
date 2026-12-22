@@ -277,8 +277,8 @@ def test_to_audit_still_carries_the_real_detail():
     assert "TAINT-CANARY-9f3a1c" in json.dumps(audit, default=str)
 
 
-# Against a throwaway dataclass: if these pass and the per-field tests fail,
-# the wiring is wrong.
+# The coercion machinery on its own: if these pass and the per-field tests
+# fail, the wiring is wrong.
 @pytest.mark.parametrize(
     "holder, bare, expected",
     [
@@ -567,7 +567,7 @@ def test_honeypot_dataclasses_wrap_a_value_of_an_unexpected_type(value):
 
 
 # `json.dumps(..., default=str)`, the audit writer's call, consults `default`
-# for values only, so a non-`str` key would fail the record's write.
+# for values only, so a key json cannot encode would fail the record's write.
 class _KeyObj:
     def __repr__(self) -> str:
         return "KEY-CANARY-8e21"

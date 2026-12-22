@@ -1,6 +1,3 @@
-"""The L4 judge. Provider calls are stubbed at `_ask_one`, go through the no-key
-paths, or run the real SDK over a stub HTTP transport.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -221,7 +218,7 @@ def test_check_works_inside_running_event_loop(monkeypatch):
 
 # Only the HTTP transport is stubbed, so a removed or renamed parameter raises
 # here as in production; a `**kw` stub cannot show a signature change. The body
-# is asserted too, because `temperature` is a raw body field.
+# is asserted too, because Anthropic's `temperature` is a raw body field.
 
 _ANTHROPIC_200 = {
     "id": "msg_regression",

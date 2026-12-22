@@ -18,8 +18,8 @@ from dataclasses import dataclass
 # bounds pathological input.
 MAX_SCAN_LEN = 600_000
 
-# Above the most blobs MAX_SCAN_LEN can hold (a blob is >= 16 chars plus a
-# separator), so harmless blobs cannot push a real one past the cap.
+# Above the most 16-char blobs plus separators that MAX_SCAN_LEN can hold. A
+# span that decodes as both base64 and hex yields two blobs, so the cap can be reached.
 MAX_BLOBS = MAX_SCAN_LEN // 17 + 1
 
 # Shorter decodes cannot hold a secret shape.

@@ -81,9 +81,8 @@ class Verdict(QuarantineFieldsCoerced):
     sanitize_stats: dict           # unicode_sanitize stats
     sanitized_text: str            # cleaned text the server should deliver
     # Untrusted, audit file only: honeypot scenario name -> provider API-error
-    # detail (`honeypot._error_detail`). Kept out of `reason` and `layers`, which
-    # carry type names only, so provider-echoed request fragments cannot reach a
-    # caller. The one field here that is not scanner-built.
+    # detail (`honeypot._error_detail`), which can echo request fragments. Kept out
+    # of `reason` and `layers`, which reach the caller.
     honeypot_api_errors: QuarantineOnly = field(default_factory=QuarantineOnly)
 
     def to_audit(self) -> dict:
@@ -254,8 +253,7 @@ def scan_text(
     layers["secret_shapes"] = "pass" if not hits else f"fail:{hits[0].name}"
     if hits:
         # Rule name only: the matched snippet is the attacker's bytes and would flow
-        # back to the calling LLM. The snippet is in the operator-only secret_shapes
-        # log.
+        # back to the calling LLM.
         return Verdict(
             ok=False,
             reason=f"secret_shape:{hits[0].name}",

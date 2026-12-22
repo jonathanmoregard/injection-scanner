@@ -9,8 +9,7 @@ on:
 permissions:
   contents: read
 
-# Superseded PR pushes are cancelled. A push to main is never cancelled, so
-# every commit on the default branch is verified.
+# Superseded PR runs are cancelled; a main run in progress is not.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

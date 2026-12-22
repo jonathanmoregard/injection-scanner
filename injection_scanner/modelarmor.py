@@ -6,8 +6,8 @@ and the strict response parse. Transport and pacing belong to `vendor_http`,
 whose hardened opener also carries the token exchange, unpaced.
 
 Each step comes before anything that costs more: credential; endpoint, built
-from `MODEL_ARMOR_PROJECT` / `_LOCATION` / `_TEMPLATE` and never read from the
-environment; size (a text needing more than `MAX_CHUNKS` windows is
+from the `MODEL_ARMOR_PROJECT` / `_LOCATION` / `_TEMPLATE` ids (no URL is read
+from the environment); size (a text needing more than `MAX_CHUNKS` windows is
 `too-large` and never sent); the limiter; then, once admitted and right before
 the POST, the OAuth token (so it cannot expire while the call queues) and the
 monthly-budget reservation (`_Spend`); last the strict parse. The first two are
@@ -15,7 +15,7 @@ monthly-budget reservation (`_Spend`); last the strict parse. The first two are
 would.
 
 `reason` carries only fixed labels, exception type names and a bounded HTTP
-status; nothing Model Armor said is read (`sanitizationMetadata` is ignored).
+status, never text Model Armor sent (`sanitizationMetadata` is ignored).
 """
 from __future__ import annotations
 
@@ -88,9 +88,8 @@ DEFAULT_MAX_CHUNKS = 8
 MAX_CHUNKS_RANGE = (1, 64)
 
 # Nothing server-side stops a project past the free tier; it is billed. A cap
-# at the free tier would refuse scans late in a heavy month, and with a panel
-# floor of 2 that refuses every report, so the default is a runaway guard, not
-# a free-tier fence. 0 refuses every call.
+# at the free tier would refuse scans late in a heavy month, so the default is
+# a runaway guard, not a free-tier fence. 0 refuses every call.
 ENV_MONTHLY_TOKENS = "MONTHLY_TOKENS"
 DEFAULT_MONTHLY_TOKENS = 20_000_000
 MONTHLY_TOKENS_RANGE = (0, 100_000_000)
@@ -490,7 +489,7 @@ def check(text: str, *, max_wait_s: float | None = None) -> VendorResult:
         for `TOKEN_URI`); `url-config-error` (project, location or template
         missing or invalid)
       * `too-large`: needs more than `MAX_CHUNKS` windows; not sent
-      * `token-error[:<status>]`: the OAuth exchange failed
+      * `token-error[:<status>]`: the OAuth exchange failed (a 429 is `HTTPError:429`)
       * `throttled` (fleet pacing, quota breaker or monthly budget),
         `limiter-error` (limiter or budget unusable), or another transport reason
         from `vendor_http.paced_post`

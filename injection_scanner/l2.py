@@ -121,7 +121,7 @@ def _run_one(
 ) -> VendorResult:
     try:
         r = check(text, max_wait_s=max_wait_s)
-    except Exception as e:  # noqa: BLE001 — Invariant 3: reduce to reject
+    except Exception as e:  # noqa: BLE001 — an adapter fault is that vendor's outage
         return VendorResult(
             ok=False, reason=f"{vendor}_unavailable:unhandled:{type(e).__name__}"
         )
@@ -237,7 +237,7 @@ def _vendor_ready(vendor: str) -> str | None:
         return f"{vendor}_unavailable:not-implemented"
     try:
         reason = adapter_ready()
-    except Exception as e:  # noqa: BLE001 — Invariant 3, as in `_run_one`
+    except Exception as e:  # noqa: BLE001 — as in `_run_one`
         return f"{vendor}_unavailable:unhandled:{type(e).__name__}"
     if reason is None:
         return _limiter_ready(vendor)

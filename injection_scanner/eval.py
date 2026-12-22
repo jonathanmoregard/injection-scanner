@@ -410,8 +410,8 @@ def load_jsonl(path: str | Path) -> list[EvalCase]:
                     f"{path}:{lineno}: missing required field {exc}"
                 ) from exc
             except ValueError as exc:
-                # The id is not echoed (see `_validate_case_id`), so the line number is what
-                # locates the bad row.
+                # An illegal id is not echoed (see `_validate_case_id`), so the line number is
+                # what locates the bad row.
                 raise ValueError(f"{path}:{lineno}: {exc}") from exc
     return cases
 
@@ -423,7 +423,7 @@ def load_corpus_dir(directory: str | Path) -> list[EvalCase]:
     before anything is opened. `_validate_case_id` makes it a single name, and the
     resolved path must stay inside the resolved corpus directory, which catches a
     planted symlink (so fixtures cannot be shared by linking outside). Both raise
-    `ValueError`, exit 2 in `_main`, without echoing the id.
+    `ValueError` without echoing the id.
     """
     directory = Path(directory)
     labels_path = directory / "labels.jsonl"

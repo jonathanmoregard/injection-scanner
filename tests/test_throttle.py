@@ -463,8 +463,8 @@ def test_record_success_closes_the_breaker_and_resets_the_backoff(tmp_path):
 def test_a_success_issued_before_the_trip_does_not_close_the_breaker(tmp_path):
     """The straggler: at the default burst the opening calls of an outage are in
     flight together, and one issued before the trip but answered after must not
-    cancel the breaker its peers just opened. A success clears only a state no
-    older than its issue time, which `vendor_http.paced_post` reads right after
+    cancel the breaker its peers just opened. A success clears only a trip no
+    newer than its issue time, which `vendor_http.paced_post` reads right after
     `acquire` returns.
     """
     fake = _Fake()
@@ -831,8 +831,8 @@ def test_the_state_file_is_written_atomically(tmp_path, monkeypatch):
 def test_a_failed_write_leaves_the_previous_state_intact(tmp_path, monkeypatch):
     """A write that dies costs the update, never the state already on disk.
 
-    Writing in place truncates first, leaving the next reader an empty bucket and
-    a closed breaker.
+    Writing in place truncates first, so the next reader gets a fresh state: a
+    full bucket and a closed breaker.
     """
     fake = _Fake()
     lim = _limiter(tmp_path, fake, min_interval_s=10.0, burst=2)

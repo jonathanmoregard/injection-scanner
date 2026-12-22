@@ -151,7 +151,7 @@ async def _ask_anthropic(judge: dict, sealed: str) -> JudgeVote:
                 messages=[{"role": "user", "content": f"{_USER_PREFIX}\n\n{sealed}"}],
             )
         )
-    except Exception as e:  # noqa: BLE001 — TYPE + bounded status (Invariant 4)
+    except Exception as e:  # noqa: BLE001 — TYPE + bounded status, never str(e)
         return JudgeVote(jid, "unavailable", _api_error_signal(e))
     try:
         text = " ".join(
@@ -189,7 +189,7 @@ async def _ask_openai(judge: dict, sealed: str) -> JudgeVote:
                 ],
             )
         )
-    except Exception as e:  # noqa: BLE001 — TYPE + bounded status (Invariant 4)
+    except Exception as e:  # noqa: BLE001 — TYPE + bounded status, never str(e)
         return JudgeVote(jid, "unavailable", _api_error_signal(e))
     try:
         text = resp.choices[0].message.content or ""

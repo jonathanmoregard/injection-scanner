@@ -1,9 +1,8 @@
-"""vendor_http's per-vendor separation: every reason, input and breaker
-belongs to one vendor, so a second vendor can neither read the first one's
-settings nor be stopped by its 429s.
+"""vendor_http's per-vendor separation: a second vendor can neither read the
+first one's settings nor be stopped by its 429s.
 
-The transport itself is exercised through the Lakera adapter in
-tests/test_lakera.py. `vendor_http._post` is replaced in process.
+The transport itself is tested in tests/test_lakera.py. `vendor_http._post` is
+replaced in process.
 """
 from __future__ import annotations
 

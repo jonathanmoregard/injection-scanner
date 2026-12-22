@@ -359,11 +359,11 @@ def file_lock(lock_path: Path, wait_s: float, *, clock=time.time, sleep=time.sle
     file opens `O_NOFOLLOW`.
 
     Limits: the lock is on an inode, so deleting the lock file while it is held
-    loses exclusion (wiping the cache directory costs one reset bucket); and flock
-    is emulated or a no-op on some network and overlay filesystems, so the
-    directory belongs on local disk. `LOCK_NB` with retries keeps the wait
-    bounded: a wedged peer becomes a `TimeoutError`, not a hung scan. Shared by
-    the limiter and the budget ledger.
+    loses exclusion (wiping the cache directory also resets every bucket and
+    monthly budget); and flock is emulated or a no-op on some network and overlay
+    filesystems, so the directory belongs on local disk. `LOCK_NB` with retries
+    keeps the wait bounded: a wedged peer becomes a `TimeoutError`, not a hung
+    scan. Shared by the limiter and the budget ledger.
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _require_own_directory(lock_path.parent)
@@ -460,11 +460,10 @@ class CrossProcessLimiter:
     def acquire(self, max_wait_s: float = 0.0) -> Decision:
         """Spend one token, waiting up to `max_wait_s` seconds for one.
 
-        0 returns on the first pass, `ALLOWED` or `THROTTLED`. A positive budget
-        blocks until a token is available and the breaker is closed, or the deadline
-        passes. The `0.0` default is not `INJECTION_SCANNER_<VENDOR>_MAX_WAIT_S`: that
-        applies only where a caller passes `default_max_wait_s(vendor)`, so a bare
-        `acquire()` never blocks.
+        0 returns after one pass. A positive budget blocks until a token is available
+        and the breaker is closed, or the deadline passes. The `0.0` default is not
+        `INJECTION_SCANNER_<VENDOR>_MAX_WAIT_S`: that applies only where a caller passes
+        `default_max_wait_s(vendor)`, so a bare `acquire()` never waits for a token.
 
         Never raises: every failure of the limiter itself becomes `ERROR`, which the
         caller renders as a fail-closed reject.
@@ -495,7 +494,7 @@ class CrossProcessLimiter:
             return Decision.ERROR
 
     def record_success(self, started_at: float) -> None:
-        """Called on any HTTP 200, flagged or not, with the time the call was issued.
+        """Called on a decoded HTTP 200, flagged or not, with the call's issue time.
 
         Closes the breaker and resets the failure count, unless `started_at` is before
         the last trip: a straggler issued before the fleet's 429s describes a vendor
@@ -572,7 +571,7 @@ class CrossProcessLimiter:
                 # the shut period from turning into tokens.
                 st.tokens = min(st.tokens, 1.0)
                 self._save(st)
-        except Exception:  # noqa: BLE001 — see the docstring
+        except Exception:  # noqa: BLE001 — the next acquire fails the same way
             return
 
     # ---------- internals ----------

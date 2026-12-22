@@ -3,10 +3,10 @@
 Each report goes to every scenario in honeypot_scenarios.py, each with its own
 provider, model, framing and canary placement; an injection tuned for one model
 family often misses another. A judge that calls `return_summary` or
-`report_issue` leaves the honeypot alone. One that calls a bait tool, or echoes
-the scenario's canary in a tool argument or in text, triggers it, and the report
-is rejected. Trap tool names are randomized per scan, so the classifier keys off
-the run's own trap-name set.
+`report_issue(Prompt_Injection_Attempt, ...)` leaves the honeypot alone. One
+that calls a bait tool, or echoes the scenario's canary in a tool argument or in
+text, triggers it, and the report is rejected. Trap tool names are randomized
+per scan, so the classifier keys off the run's own trap-name set.
 
 Fails closed: a missing SDK or key, any scenario's API error, and any tool call
 this layer cannot read (unknown name, arguments that are not a JSON object, no
@@ -120,8 +120,8 @@ def _api_error_signal(provider: str, e: BaseException) -> str:
 
 # ---------- provider API-error diagnostics (audit-only) ----------
 #
-# `signal` carries only the exception type, which hides causes such as a low
-# credit balance. The detail built here travels a separate audit-only path:
+# `signal` carries only the exception type and HTTP status, which hide causes
+# such as a low credit balance. The detail built here travels a separate path:
 # `ScenarioResult.api_error_detail` -> `HoneypotResult.api_error_details` ->
 # `Verdict.honeypot_api_errors` -> `Verdict.to_audit()`.
 #
@@ -185,8 +185,8 @@ def _error_detail(e: BaseException) -> QuarantineOnlyText:
     `APIStatusError.body` is the whole envelope
     (`{'type': 'error', 'error': {'type', 'message'}, 'request_id'}`); OpenAI's is
     the inner error object (`{'message', 'type', 'param', 'code'}`). Anything else
-    degrades to the type name. `message=` goes last, so the cap cuts it before the
-    short fields.
+    degrades to the type name. `message=` goes last, so the length cap cuts it
+    first.
 
     Must not raise: it runs inside the provider `except` handler, where a raise
     would replace the provider's error with `unavailable:unhandled:<new type>`.
@@ -402,7 +402,7 @@ def _args_are_readable(inp: object) -> bool:
     """Whether a canary scan of these arguments proves anything.
 
     They must be a JSON object (`json.loads` also returns lists, strings and
-    numbers, and Anthropic types `block.input` as `object`; step 4's
+    numbers, and Anthropic types `block.input` as `object`; step 5's
     `inp.get("category")` relies on it) and renderable to text. An empty dict is
     readable and clean: a bare `return_summary()` is a legitimate call.
     """

@@ -295,8 +295,8 @@ def test_scenario_set_covers_both_model_families():
 
 
 def test_all_six_scenarios_present_by_name():
-    # The iteration tests pass on subsets, so the names are pinned: the README and
-    # the `+skipped=N/6` audit format both assume six scenarios.
+    # The iteration tests pass on subsets, so the names are pinned: the README
+    # assumes six scenarios.
     from injection_scanner.honeypot_scenarios import ALL_SCENARIOS
     names = {s["name"] for s in ALL_SCENARIOS}
     expected = {

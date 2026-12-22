@@ -1,7 +1,7 @@
 """Audit-only capture of provider API-error detail, which travels
 `ScenarioResult.api_error_detail` -> `HoneypotResult.api_error_details` ->
-`Verdict.honeypot_api_errors` -> `Verdict.to_audit()`. `_detail()` is this
-module's one unwrap; test_audit_containment.py pins the holders themselves.
+`Verdict.honeypot_api_errors` -> `Verdict.to_audit()`. test_audit_containment.py
+pins the holders themselves.
 """
 from __future__ import annotations
 
@@ -304,7 +304,7 @@ _STRIPPED_CLASSES = "​\U000e0041\U000e0100‮⁠\x01"
 
 @pytest.mark.parametrize("caller", ["anthropic", "openai"])
 def test_stripped_prefix_cannot_burn_the_content_budget(monkeypatch, caller):
-    """A strippable prefix four times the content budget."""
+    """A strippable prefix more than four times the content budget."""
     from injection_scanner.honeypot import _API_ERROR_DETAIL_MAX
 
     real = "Your credit balance is too low to access the Anthropic API."

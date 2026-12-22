@@ -40,8 +40,6 @@ def test_encoded_key_after_many_benign_blobs_is_caught():
 
 
 def test_blob_cap_cannot_be_exhausted_inside_a_max_size_report():
-    # Exactly MAX_BLOBS harmless blobs (~150 KiB) in front of the key still fit in
-    # a 512 KiB report.
     benign = " ".join(
         base64.b64encode(f"benign paragraph {i:05d}".encode()).decode()
         for i in range(6000)

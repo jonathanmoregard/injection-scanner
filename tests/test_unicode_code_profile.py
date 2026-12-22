@@ -11,7 +11,7 @@ import pytest
 from injection_scanner import unicode_sanitize as us
 
 
-# The prose strip set, which the code profile must leave unchanged. Spelled out
+# The prose profile's strip set, which the code profile must not change. Spelled out
 # independently of the module constants so a prose change cannot hide behind a
 # matching constant change.
 _PROSE_BEFORE = (

@@ -10,8 +10,8 @@ Callers rely on two properties: nothing here raises, since every call site is
 inside an `except` handler building a fail-closed result; and the output is a
 real `int` or None, never a passthrough. The reason phrase, response body, SDK
 error body and text headers do not belong here, because providers can echo
-request fragments in them; they go to the honeypot's audit-only
-`api_error_detail`.
+request fragments in them; only the honeypot's audit-only `api_error_detail`
+may carry them.
 """
 from __future__ import annotations
 

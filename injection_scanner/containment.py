@@ -140,9 +140,9 @@ class QuarantineOnly(_OpaqueHolder):
     _UNCOERCED_KEY = "<uncoerced>"
 
     def __init__(self, values: Mapping[str, str] | None = None) -> None:
-        # Keys and values become `str`: `json.dumps(..., default=str)` consults
-        # `default` for values only, so a non-`str` key would stop the audit record
-        # from being written. Cannot raise, and a `str` stays verbatim.
+        # Keys and values become `str`, a `str` verbatim: `default=str` in the audit
+        # writer's `json.dumps` covers values only, so a tuple or object key would stop
+        # the record being written. Converting one item cannot raise.
         self._values: dict[str, str] = (
             {self._as_text(k): self._as_text(v) for k, v in values.items()}
             if values
